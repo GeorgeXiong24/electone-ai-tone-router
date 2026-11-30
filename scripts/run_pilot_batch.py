@@ -44,7 +44,7 @@ def discover_targets():
         if not rms_map:
             continue
         # Prefer melodic/harmonic stems over bass unless bass is the only active one
-        melodic = {k: v for k, v in rms_map.items() if k in ("guitar", "piano", "other") and v > -42.0}
+        melodic = {k: v for k, v in rms_map.items() if k in ("guitar", "piano", "other") and v > -32.0}
         if melodic:
             best_stem = max(melodic, key=lambda k: melodic[k])
         else:
@@ -52,8 +52,8 @@ def discover_targets():
 
         if best_stem == "bass":
             kb = "pedal"
-        elif best_stem in ("piano", "other") and "guitar" in song or "piano" in song or "violin" in song or "sax" in song or "flute" in song or "electric" in song:
-            kb = "right" if best_stem in ("piano", "other") else "left"
+        elif best_stem in ("piano", "other"):
+            kb = "right"
         else:
             kb = "left"
 
