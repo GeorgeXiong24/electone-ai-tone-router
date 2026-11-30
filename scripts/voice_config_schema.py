@@ -153,7 +153,8 @@ def _phrase_for_keyboard(kb_cn):
     return bst.pedal_phrase()
 
 
-def compile_and_render(song, keyboard, stem, cfg, iter_dir):
+def compile_and_render(song, keyboard, stem, cfg, iter_dir,
+                       cached_clean_wav=None, cached_anchors=None):
     """Clean stem -> extract/filter anchors -> resynthesize WAVs -> write SFZ -> render 1:1."""
     import soundfile as sf
 
@@ -162,16 +163,20 @@ def compile_and_render(song, keyboard, stem, cfg, iter_dir):
     os.makedirs(iter_dir, exist_ok=True)
 
     stem_dir = os.path.join(_cache_env.WORKSPACE, "stems", song)
-    clean_rep = stem_cleaner.clean_stem(
-        stem_dir,
-        stem,
-        bleed_strength=clean_cfg["cleaning"]["bleed_strength"],
-        hpss_keep_percussive=clean_cfg["cleaning"]["hpss_keep_percussive"],
-        mad_thresh=clean_cfg["cleaning"]["mad_thresh"],
-        out_dir=os.path.join(iter_dir, "cleaned"),
-        song_name=song,
-    )
-    cleaned_wav = clean_rep["cleaned_wav"]
+    if cached_clean_wav and os.path.isfile(cached_clean_wav):
+        cleaned_wav = cached_clean_wav
+        clean_rep = {"cleaned_wav": cleaned_wav, "cached": True}
+    else:
+        clean_rep = stem_cleaner.clean_stem(
+            stem_dir,
+            stem,
+            bleed_strength=clean_cfg["cleaning"]["bleed_strength"],
+            hpss_keep_percussive=clean_cfg["cleaning"]["hpss_keep_percussive"],
+            mad_thresh=clean_cfg["cleaning"]["mad_thresh"],
+            out_dir=os.path.join(iter_dir, "cleaned"),
+            song_name=song,
+        )
+        cleaned_wav = clean_rep["cleaned_wav"]
     y_clean, sr = sf.read(cleaned_wav, dtype="float64", always_2d=False)
     if y_clean.ndim > 1:
         y_clean = y_clean.mean(axis=1)
@@ -188,15 +193,26 @@ def compile_and_render(song, keyboard, stem, cfg, iter_dir):
         )
         ar.CFG["sustain_len_s"] = samp_cfg["sustain_len_s"]
 
-        anchors = ae.extract_anchors(y_clean, sr=sr, n_anchors=4)
-        if not anchors:
-            raise RuntimeError(f"No valid pitch anchors found in cleaned {stem} stem")
+        if cached_anchors:
+            anchors_raw = [copy.deepcopy(a) for a in cached_anchors]
+            dropped = []
+        else:
+            anchors_extracted = ae.extract_anchors(y_clean, sr=sr, n_anchors=4)
+            if not anchors_extracted:
+                raise RuntimeError(f"No valid pitch anchors found in cleaned {stem} stem")
+            anchors_raw = [copy.deepcopy(a) for a in anchors_extracted]
+            dropped = []
+
+        anchors = [copy.deepcopy(a) for a in anchors_raw]
         for a in anchors:
             ar.prepare_anchor_fragment(a, y_clean, sr)
         anchors = [a for a in anchors if "_seg" in a]
-        anchors, dropped = stem_cleaner.filter_outlier_anchors(
-            anchors, mad_thresh=clean_cfg["cleaning"]["mad_thresh"]
-        )
+        if not cached_anchors:
+            anchors, dropped = stem_cleaner.filter_outlier_anchors(
+                anchors, mad_thresh=clean_cfg["cleaning"]["mad_thresh"]
+            )
+            kept_midis = {round(float(a["midi"]), 3) for a in anchors}
+            anchors_raw = [a for a in anchors_raw if round(float(a["midi"]), 3) in kept_midis]
         if not anchors:
             raise RuntimeError("All anchors filtered out")
 
@@ -232,6 +248,7 @@ def compile_and_render(song, keyboard, stem, cfg, iter_dir):
         "n_anchors_kept": len(anchors),
         "n_anchors_dropped": len(dropped),
         "anchor_midis": [round(float(a["midi"]), 1) for a in anchors],
+        "anchors_raw": anchors_raw,
     }
 
 

@@ -154,9 +154,10 @@ def deepseek_plan_next(current_cfg, metrics, qwen_critique):
         f"Local DSP Metrics (cand vs ref):\n{json.dumps(metrics, indent=2)}\n\n"
         f"Qwen Critique:\n{json.dumps(qwen_critique, indent=2)}\n\n"
         "Rules:\n"
-        "1. Keep 'engine' as 'anchor_sfz'.\n"
-        "2. Adjust eq1_db (110Hz), eq2_db (750Hz), eq3_db (4000Hz), cutoff_hz, fil_veltrack, "
-        "ampeg_attack, ampeg_release, comb_cents, bleed_strength, hpss_keep_percussive based on band_delta_db and critique.\n"
+        "1. Keep 'engine' as 'anchor_sfz' and keep 'cleaning' parameters unchanged (stem & anchors are locked).\n"
+        "2. Optimize 'sampling' (comb_cents, comb_attenuate_db, attack_keep_ms, sustain_len_s) and 'sfz' "
+        "(cutoff_hz, fil_veltrack, amp_veltrack, ampeg_attack, ampeg_release, resonance, eq1_db, eq2_db, eq3_db) "
+        "based on band_delta_db and Qwen's critique.\n"
         "3. Output ONLY the complete VoiceConfig JSON object, no markdown or extra text."
     )
     messages = [{"role": "user", "content": prompt}]
@@ -177,11 +178,20 @@ def run_teacher_loop(song, keyboard, stem, max_iters=3, apply=False):
     best_idx = 0
     best_entry = None
     current_cfg = vcs.DEFAULT_CONFIG
+    locked_clean_wav = None
+    locked_anchors = None
 
     for it in range(max_iters):
         iter_dir = os.path.join(run_root, f"iter_{it}")
         print(f"[iter {it}/{max_iters-1}] compiling & rendering {song} | {keyboard} | {stem} ...")
-        build = vcs.compile_and_render(song, keyboard, stem, current_cfg, iter_dir)
+        build = vcs.compile_and_render(
+            song, keyboard, stem, current_cfg, iter_dir,
+            cached_clean_wav=locked_clean_wav,
+            cached_anchors=locked_anchors,
+        )
+        if it == 0:
+            locked_clean_wav = build["cleaned_wav"]
+            locked_anchors = build["anchors_raw"]
         metrics = pe.evaluate_pair(build["cleaned_wav"], build["audition_wav"])
 
         if it == 0:
