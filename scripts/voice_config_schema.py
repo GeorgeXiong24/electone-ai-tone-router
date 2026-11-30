@@ -124,14 +124,31 @@ def validate_and_clamp(cfg):
                 val = float(np.clip(val, lo, hi))
             out[sec][key] = round(val, 5)
 
-    # Anti-muffle floor for seed_sfz so dark/distant recordings cannot blanket real instruments
+    # Instrument-preserving bounds for seed_sfz so EQ/filter sculpts color without destroying identity
     if out["engine"] == "seed_sfz":
-        if out["seed_instrument"] in ("piano", "electric_piano", "acoustic_guitar"):
-            min_cut = 2200.0
-        elif out["seed_instrument"] in ("violin", "flute", "saxophone"):
-            min_cut = 1800.0
+        if out["seed_instrument"] in ("violin", "flute"):
+            min_cut = 6500.0
+        elif out["seed_instrument"] in ("piano", "electric_piano", "acoustic_guitar", "saxophone"):
+            min_cut = 3000.0
         else:
-            min_cut = 1200.0
+            min_cut = 1500.0
+        if out["sfz"]["cutoff_hz"] < min_cut:
+            out["sfz"]["cutoff_hz"] = min_cut
+            clamped.append("sfz.cutoff_hz (anti-muffle)")
+        for eq_k in ("eq1_db", "eq2_db", "eq3_db"):
+            v = out["sfz"][eq_k]
+            if v < -3.0 or v > 3.0:
+                out["sfz"][eq_k] = float(np.clip(v, -3.0, 3.0))
+                clamped.append(f"sfz.{eq_k} (seed-bounds)")
+        if out["seed_instrument"] in ("violin", "flute"):
+            if out["sfz"]["eq3_db"] < -1.5:
+                out["sfz"]["eq3_db"] = -1.5
+                clamped.append("sfz.eq3_db (preserve-air)")
+            if out["sfz"]["eq1_db"] > 1.5:
+                out["sfz"]["eq1_db"] = 1.5
+                clamped.append("sfz.eq1_db (no-rumble)")
+    else:
+        min_cut = 2200.0
         if out["sfz"]["cutoff_hz"] < min_cut:
             out["sfz"]["cutoff_hz"] = min_cut
             clamped.append("sfz.cutoff_hz (anti-muffle)")
@@ -139,12 +156,14 @@ def validate_and_clamp(cfg):
     return out, clamped
 
 
-def _write_sfz_from_cfg(sfz_path, samples, sfz_cfg, keyboard):
+def _write_sfz_from_cfg(sfz_path, samples, sfz_cfg, keyboard, volume_db=10.0):
     """Write SFZ 2.0 instrument with bounded <global> opcodes and full-span outer regions."""
+    amp_pct = 100.0 * (10.0 ** (float(volume_db) / 20.0))
     lines = [
         "// electone-ai-tone-router : AI-planned SFZ instrument",
         f"// keyboard={keyboard}  keys={min(samples)}..{max(samples)}",
         "<global>",
+        f"amplitude={amp_pct:.1f}",
         f"amp_veltrack={sfz_cfg['amp_veltrack']:g}",
         "fil_type=lpf_2p",
         f"cutoff={sfz_cfg['cutoff_hz']:g}",
@@ -188,7 +207,7 @@ def _expand_sfz_includes(sfz_path, depth=0):
     return out_lines
 
 
-def _write_seed_sfz_from_cfg(out_sfz, seed_sfz_path, sfz_cfg, keyboard):
+def _write_seed_sfz_from_cfg(out_sfz, seed_sfz_path, sfz_cfg, keyboard, volume_db=0.0):
     """Wrap a registered multi-sample seed SFZ with AI-planned <global> shaping opcodes."""
     raw_lines = _expand_sfz_includes(seed_sfz_path)
     seed_dir = os.path.dirname(os.path.abspath(seed_sfz_path))
@@ -215,7 +234,7 @@ def _write_seed_sfz_from_cfg(out_sfz, seed_sfz_path, sfz_cfg, keyboard):
             rel_dp = s.split("=", 1)[1].strip()
             dp_abs = os.path.normpath(os.path.join(seed_dir, rel_dp))
             continue
-        if in_global and (low.startswith("ampeg_attack=") or low.startswith("ampeg_release=") or low.startswith("amp_veltrack=")):
+        if in_global and (low.startswith("ampeg_attack=") or low.startswith("ampeg_release=") or low.startswith("amp_veltrack=") or low.startswith("volume=")):
             continue
         # Remove conflicting global shaping opcodes so AI params take effect
         if any(low.startswith(p) for p in strip_prefixes):
@@ -229,12 +248,14 @@ def _write_seed_sfz_from_cfg(out_sfz, seed_sfz_path, sfz_cfg, keyboard):
     vib_cents = float(sfz_cfg.get("lfo_vibrato_cents", 0.0))
     vib_hz = float(sfz_cfg.get("lfo_vibrato_hz", 5.0))
 
+    amp_pct = 100.0 * (10.0 ** (float(volume_db) / 20.0))
     header = [
         "// electone-ai-tone-router : AI-shaped seed SFZ instrument",
         f"// keyboard={keyboard}  source={os.path.basename(seed_sfz_path)}",
         "<control>",
         f"default_path={dp_fwd}",
         "<global>",
+        f"amplitude={amp_pct:.1f}",
         f"amp_veltrack={sfz_cfg['amp_veltrack']:g}",
         "fil_type=lpf_2p",
         f"cutoff={sfz_cfg['cutoff_hz']:g}",
@@ -313,7 +334,13 @@ def compile_and_render(song, keyboard, stem, cfg, iter_dir,
         if seed_name not in registry:
             raise ValueError(f"Unknown seed_instrument: {seed_name}")
         seed_info = registry[seed_name]
-        _write_seed_sfz_from_cfg(sfz_path, seed_info["sfz_path"], clean_cfg["sfz"], kb_cn)
+        _write_seed_sfz_from_cfg(
+            sfz_path,
+            seed_info["sfz_path"],
+            clean_cfg["sfz"],
+            kb_cn,
+            volume_db=float(seed_info.get("volume_db", 0.0)),
+        )
 
         events = _phrase_for_keyboard(kb_cn, seed_instrument=seed_name)
         aud_wav = os.path.join(iter_dir, "audition.wav")

@@ -171,7 +171,7 @@ def deepseek_plan_next(current_cfg, metrics, qwen_critique):
         "2. Optimize 'sfz' (cutoff_hz, fil_veltrack, amp_veltrack, ampeg_attack, ampeg_release, "
         "resonance, eq1_db, eq2_db, eq3_db, lfo_vibrato_cents, lfo_vibrato_hz) "
         + ("and 'sampling' (comb_cents, comb_attenuate_db, attack_keep_ms, sustain_len_s) " if eng == "anchor_sfz" else "")
-        + "based on band_delta_db and Qwen's critique. Keep lfo_vibrato_cents=0 for piano/guitar.\n"
+        + "based on band_delta_db and Qwen's critique. Keep lfo_vibrato_cents=0 (seeds already have natural recorded vibrato).\n"
         "3. Output ONLY the complete VoiceConfig JSON object, no markdown or extra text."
     )
     messages = [{"role": "user", "content": prompt}]
@@ -205,8 +205,7 @@ def run_teacher_loop(song, keyboard, stem, max_iters=3, apply=False,
             current_cfg["sfz"]["cutoff_hz"] = info["default_cutoff_hz"]
             current_cfg["sfz"]["ampeg_attack"] = info["default_attack"]
             current_cfg["sfz"]["ampeg_release"] = info["default_release"]
-            if initial_seed in ("violin", "flute", "saxophone"):
-                current_cfg["sfz"]["lfo_vibrato_cents"] = 6.0
+            current_cfg["sfz"]["lfo_vibrato_cents"] = 0.0
     locked_clean_wav = None
     locked_anchors = None
 

@@ -72,7 +72,7 @@ def build_registry():
         os.path.join(LIB_ROOT, "karoryfer_guitar.sfz"),
         r"D:\SampleLibraries\guitar_alt",
         file_prefix="black_mf_",
-        octave_shift=0,
+        octave_shift=-12,
         default_cutoff=6500.0,
         attack=0.002,
         release=0.35,
@@ -100,6 +100,7 @@ def build_registry():
             "min_cutoff_hz": 2200.0,
             "default_attack": 0.002,
             "default_release": 0.45,
+            "volume_db": 0.0,
             "sustained": False,
         },
         "electric_piano": {
@@ -108,6 +109,7 @@ def build_registry():
             "min_cutoff_hz": 2200.0,
             "default_attack": 0.002,
             "default_release": 0.40,
+            "volume_db": 4.0,
             "sustained": False,
         },
         "acoustic_guitar": {
@@ -116,6 +118,7 @@ def build_registry():
             "min_cutoff_hz": 2200.0,
             "default_attack": 0.002,
             "default_release": 0.35,
+            "volume_db": 14.0,
             "sustained": False,
         },
         "bass": {
@@ -124,14 +127,16 @@ def build_registry():
             "min_cutoff_hz": 1200.0,
             "default_attack": 0.003,
             "default_release": 0.30,
+            "volume_db": 8.0,
             "sustained": False,
         },
         "violin": {
             "sfz_path": os.path.abspath(violin_sfz),
-            "default_cutoff_hz": 9000.0,
-            "min_cutoff_hz": 1800.0,
-            "default_attack": 0.035,
-            "default_release": 0.55,
+            "default_cutoff_hz": 14000.0,
+            "min_cutoff_hz": 6500.0,
+            "default_attack": 0.015,
+            "default_release": 0.40,
+            "volume_db": 14.0,
             "sustained": True,
         },
         "flute": {
@@ -140,6 +145,7 @@ def build_registry():
             "min_cutoff_hz": 1800.0,
             "default_attack": 0.030,
             "default_release": 0.45,
+            "volume_db": 15.0,
             "sustained": True,
         },
         "saxophone": {
@@ -148,6 +154,7 @@ def build_registry():
             "min_cutoff_hz": 1800.0,
             "default_attack": 0.020,
             "default_release": 0.40,
+            "volume_db": 6.0,
             "sustained": True,
         },
     }
