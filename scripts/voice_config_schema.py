@@ -2,6 +2,7 @@
 import copy
 import json
 import os
+import re
 import sys
 import numpy as np
 
@@ -37,11 +38,14 @@ PARAM_BOUNDS = {
         "eq1_db": (-6.0, 6.0),
         "eq2_db": (-6.0, 6.0),
         "eq3_db": (-6.0, 6.0),
+        "lfo_vibrato_cents": (0.0, 25.0),
+        "lfo_vibrato_hz": (3.5, 6.5),
     },
 }
 
 DEFAULT_CONFIG = {
     "engine": "anchor_sfz",
+    "seed_instrument": "none",
     "cleaning": {
         "bleed_strength": 0.50,
         "hpss_keep_percussive": 0.35,
@@ -63,10 +67,14 @@ DEFAULT_CONFIG = {
         "eq1_db": 0.0,
         "eq2_db": 0.0,
         "eq3_db": 0.0,
+        "lfo_vibrato_cents": 0.0,
+        "lfo_vibrato_hz": 5.0,
     },
 }
 
-ALLOWED_ENGINES = {"anchor_sfz", "vital_wavetable", "piano_seed"}
+ALLOWED_ENGINES = {"anchor_sfz", "seed_sfz", "vital_wavetable", "piano_seed"}
+ALLOWED_SEEDS = {"none", "piano", "electric_piano", "acoustic_guitar", "bass", "violin", "flute", "saxophone"}
+SEED_REGISTRY_PATH = os.path.join(_cache_env.WORKSPACE, "libraries", "seed_registry.json")
 
 _KB_MAP = {
     "right": "右手", "upper": "右手", "右手": "右手",
@@ -91,6 +99,12 @@ def validate_and_clamp(cfg):
         eng = "anchor_sfz"
     out["engine"] = eng
 
+    seed = cfg.get("seed_instrument", DEFAULT_CONFIG["seed_instrument"])
+    if seed not in ALLOWED_SEEDS:
+        clamped.append("seed_instrument")
+        seed = "none"
+    out["seed_instrument"] = seed
+
     for sec, bounds_map in PARAM_BOUNDS.items():
         src_sec = cfg.get(sec)
         if not isinstance(src_sec, dict):
@@ -109,6 +123,19 @@ def validate_and_clamp(cfg):
                 clamped.append(f"{sec}.{key}")
                 val = float(np.clip(val, lo, hi))
             out[sec][key] = round(val, 5)
+
+    # Anti-muffle floor for seed_sfz so dark/distant recordings cannot blanket real instruments
+    if out["engine"] == "seed_sfz":
+        if out["seed_instrument"] in ("piano", "electric_piano", "acoustic_guitar"):
+            min_cut = 2200.0
+        elif out["seed_instrument"] in ("violin", "flute", "saxophone"):
+            min_cut = 1800.0
+        else:
+            min_cut = 1200.0
+        if out["sfz"]["cutoff_hz"] < min_cut:
+            out["sfz"]["cutoff_hz"] = min_cut
+            clamped.append("sfz.cutoff_hz (anti-muffle)")
+
     return out, clamped
 
 
@@ -144,7 +171,104 @@ def _write_sfz_from_cfg(sfz_path, samples, sfz_cfg, keyboard):
     return sfz_path
 
 
-def _phrase_for_keyboard(kb_cn):
+def _expand_sfz_includes(sfz_path, depth=0):
+    """Recursively inline #include directives relative to each SFZ file's dir."""
+    if depth > 4 or not os.path.isfile(sfz_path):
+        return []
+    base_dir = os.path.dirname(os.path.abspath(sfz_path))
+    out_lines = []
+    with open(sfz_path, "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            m = re.match(r'^\s*#include\s+"([^"]+)"', line)
+            if m:
+                inc_path = os.path.normpath(os.path.join(base_dir, m.group(1)))
+                out_lines.extend(_expand_sfz_includes(inc_path, depth + 1))
+            else:
+                out_lines.append(line.rstrip("\r\n"))
+    return out_lines
+
+
+def _write_seed_sfz_from_cfg(out_sfz, seed_sfz_path, sfz_cfg, keyboard):
+    """Wrap a registered multi-sample seed SFZ with AI-planned <global> shaping opcodes."""
+    raw_lines = _expand_sfz_includes(seed_sfz_path)
+    seed_dir = os.path.dirname(os.path.abspath(seed_sfz_path))
+    dp_abs = seed_dir
+
+    # Detect existing default_path= in the seed SFZ and resolve it
+    body_lines = []
+    strip_prefixes = (
+        "default_path=", "cutoff=", "fil_type=", "fil_veltrack=",
+        "resonance=", "eq1_", "eq2_", "eq3_",
+        "lfo01_pitch=", "lfo01_freq=",
+        "<control>", "<global>",
+    )
+    in_global = False
+    for ln in raw_lines:
+        s = ln.strip()
+        low = s.lower()
+        if low.startswith("<control>") or low.startswith("<global>"):
+            in_global = low.startswith("<global>")
+            continue
+        if low.startswith("<group>") or low.startswith("<region>") or low.startswith("<master>") or low.startswith("<curve>"):
+            in_global = False
+        if low.startswith("default_path="):
+            rel_dp = s.split("=", 1)[1].strip()
+            dp_abs = os.path.normpath(os.path.join(seed_dir, rel_dp))
+            continue
+        if in_global and (low.startswith("ampeg_attack=") or low.startswith("ampeg_release=") or low.startswith("amp_veltrack=")):
+            continue
+        # Remove conflicting global shaping opcodes so AI params take effect
+        if any(low.startswith(p) for p in strip_prefixes):
+            continue
+        body_lines.append(ln)
+
+    dp_fwd = dp_abs.replace("\\", "/")
+    if not dp_fwd.endswith("/"):
+        dp_fwd += "/"
+
+    vib_cents = float(sfz_cfg.get("lfo_vibrato_cents", 0.0))
+    vib_hz = float(sfz_cfg.get("lfo_vibrato_hz", 5.0))
+
+    header = [
+        "// electone-ai-tone-router : AI-shaped seed SFZ instrument",
+        f"// keyboard={keyboard}  source={os.path.basename(seed_sfz_path)}",
+        "<control>",
+        f"default_path={dp_fwd}",
+        "<global>",
+        f"amp_veltrack={sfz_cfg['amp_veltrack']:g}",
+        "fil_type=lpf_2p",
+        f"cutoff={sfz_cfg['cutoff_hz']:g}",
+        f"fil_veltrack={sfz_cfg['fil_veltrack']:g}",
+        f"resonance={sfz_cfg['resonance']:g}",
+        f"ampeg_attack={sfz_cfg['ampeg_attack']:g}",
+        f"ampeg_release={sfz_cfg['ampeg_release']:g}",
+        f"eq1_freq=110 eq1_bw=1.0 eq1_gain={sfz_cfg['eq1_db']:.2f}",
+        f"eq2_freq=750 eq2_bw=1.0 eq2_gain={sfz_cfg['eq2_db']:.2f}",
+        f"eq3_freq=4000 eq3_bw=1.0 eq3_gain={sfz_cfg['eq3_db']:.2f}",
+    ]
+    if vib_cents > 0.1:
+        header += [
+            f"lfo01_pitch={vib_cents:.2f}",
+            f"lfo01_freq={vib_hz:.2f}",
+        ]
+
+    # Insert our <global> block cleanly before the seed body (if seed has <global>, merge under it)
+    os.makedirs(os.path.dirname(os.path.abspath(out_sfz)), exist_ok=True)
+    with open(out_sfz, "w", encoding="utf-8") as f:
+        f.write("\n".join(header) + "\n\n" + "\n".join(body_lines) + "\n")
+    return out_sfz
+
+
+def _phrase_for_keyboard(kb_cn, seed_instrument="none"):
+    if seed_instrument in ("violin", "flute", "saxophone"):
+        # Sustained, legato melodic phrase so bowed/wind seeds play their real sustain
+        return [
+            (0.0, 1.05, 64, 0.85),
+            (1.10, 1.05, 67, 0.85),
+            (2.20, 1.15, 69, 0.88),
+            (3.40, 1.25, 72, 0.90),
+            (4.70, 1.25, 71, 0.85),
+        ]
     if kb_cn == "右手":
         return bst.upper_phrase()
     if kb_cn == "左手":
@@ -155,7 +279,7 @@ def _phrase_for_keyboard(kb_cn):
 
 def compile_and_render(song, keyboard, stem, cfg, iter_dir,
                        cached_clean_wav=None, cached_anchors=None):
-    """Clean stem -> extract/filter anchors -> resynthesize WAVs -> write SFZ -> render 1:1."""
+    """Clean stem -> build SFZ (anchor_sfz or seed_sfz) -> render 1:1 via sfizz_cli."""
     import soundfile as sf
 
     clean_cfg, clamped = validate_and_clamp(cfg)
@@ -177,6 +301,36 @@ def compile_and_render(song, keyboard, stem, cfg, iter_dir,
             song_name=song,
         )
         cleaned_wav = clean_rep["cleaned_wav"]
+
+    slug = tone_paths.song_slug(song)
+    sfz_path = os.path.join(iter_dir, f"{slug}_{tone_paths.ascii_keyboard(kb_cn)}.sfz")
+
+    if clean_cfg["engine"] == "seed_sfz":
+        if not os.path.isfile(SEED_REGISTRY_PATH):
+            raise FileNotFoundError(f"Missing seed registry: {SEED_REGISTRY_PATH}")
+        registry = json.load(open(SEED_REGISTRY_PATH, encoding="utf-8"))
+        seed_name = clean_cfg["seed_instrument"]
+        if seed_name not in registry:
+            raise ValueError(f"Unknown seed_instrument: {seed_name}")
+        seed_info = registry[seed_name]
+        _write_seed_sfz_from_cfg(sfz_path, seed_info["sfz_path"], clean_cfg["sfz"], kb_cn)
+
+        events = _phrase_for_keyboard(kb_cn, seed_instrument=seed_name)
+        aud_wav = os.path.join(iter_dir, "audition.wav")
+        render_info = nr.render_sfz(sfz_path, events, aud_wav, sr=tc.SR)
+        return {
+            "config": clean_cfg,
+            "clamped": clamped,
+            "sfz_path": os.path.abspath(sfz_path),
+            "audition_wav": render_info["wav_path"],
+            "cleaned_wav": cleaned_wav,
+            "clean_report": clean_rep,
+            "render_info": render_info,
+            "n_anchors_kept": 0,
+            "n_anchors_dropped": 0,
+            "anchor_midis": [],
+            "anchors_raw": [],
+        }
     y_clean, sr = sf.read(cleaned_wav, dtype="float64", always_2d=False)
     if y_clean.ndim > 1:
         y_clean = y_clean.mean(axis=1)

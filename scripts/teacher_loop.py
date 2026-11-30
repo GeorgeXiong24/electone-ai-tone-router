@@ -35,7 +35,8 @@ def _get_api_key():
     return key
 
 
-def _call_commandcode(model, messages, *, max_tokens=2048, temperature=0.2, timeout=90):
+def _call_commandcode(model, messages, *, max_tokens=2048, temperature=0.2, timeout=150):
+    import socket
     api_key = _get_api_key()
     body = json.dumps({
         "model": model,
@@ -43,22 +44,32 @@ def _call_commandcode(model, messages, *, max_tokens=2048, temperature=0.2, time
         "max_tokens": max_tokens,
         "temperature": temperature,
     }).encode("utf-8")
-    req = urllib.request.Request(
-        COMMANDCODE_URL,
-        data=body,
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "User-Agent": "curl/8.4.0",
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        err_body = e.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"CommandCode HTTP {e.code}: {err_body[:400]}") from e
+    for attempt in range(2):
+        req = urllib.request.Request(
+            COMMANDCODE_URL,
+            data=body,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+                "User-Agent": "curl/8.4.0",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            break
+        except (TimeoutError, socket.timeout) as e:
+            if attempt == 0:
+                print(f"  [retry] {model} timed out ({timeout}s), retrying once...")
+                continue
+            raise
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode("utf-8", errors="replace")
+            if e.code in (502, 503, 504, 524) and attempt == 0:
+                print(f"  [retry] {model} HTTP {e.code}, retrying once...")
+                continue
+            raise RuntimeError(f"CommandCode HTTP {e.code}: {err_body[:400]}") from e
 
     msg = data["choices"][0]["message"]
     content = (msg.get("content") or "").strip()
@@ -145,6 +156,8 @@ def qwen_critique_blind_ab(png_path, metrics_a, metrics_b):
 
 def deepseek_plan_next(current_cfg, metrics, qwen_critique):
     """DeepSeek-V4.1-Flash proposes the next bounded VoiceConfig JSON."""
+    eng = current_cfg.get("engine", "anchor_sfz")
+    seed = current_cfg.get("seed_instrument", "none")
     prompt = (
         "You are an expert SFZ & DSP voice-config planner.\n"
         "Given the current VoiceConfig, local spectral/envelope metrics, and Qwen's visual critique, "
@@ -154,21 +167,26 @@ def deepseek_plan_next(current_cfg, metrics, qwen_critique):
         f"Local DSP Metrics (cand vs ref):\n{json.dumps(metrics, indent=2)}\n\n"
         f"Qwen Critique:\n{json.dumps(qwen_critique, indent=2)}\n\n"
         "Rules:\n"
-        "1. Keep 'engine' as 'anchor_sfz' and keep 'cleaning' parameters unchanged (stem & anchors are locked).\n"
-        "2. Optimize 'sampling' (comb_cents, comb_attenuate_db, attack_keep_ms, sustain_len_s) and 'sfz' "
-        "(cutoff_hz, fil_veltrack, amp_veltrack, ampeg_attack, ampeg_release, resonance, eq1_db, eq2_db, eq3_db) "
-        "based on band_delta_db and Qwen's critique.\n"
+        f"1. Keep 'engine' as '{eng}', 'seed_instrument' as '{seed}', and keep 'cleaning' parameters unchanged.\n"
+        "2. Optimize 'sfz' (cutoff_hz, fil_veltrack, amp_veltrack, ampeg_attack, ampeg_release, "
+        "resonance, eq1_db, eq2_db, eq3_db, lfo_vibrato_cents, lfo_vibrato_hz) "
+        + ("and 'sampling' (comb_cents, comb_attenuate_db, attack_keep_ms, sustain_len_s) " if eng == "anchor_sfz" else "")
+        + "based on band_delta_db and Qwen's critique. Keep lfo_vibrato_cents=0 for piano/guitar.\n"
         "3. Output ONLY the complete VoiceConfig JSON object, no markdown or extra text."
     )
     messages = [{"role": "user", "content": prompt}]
     raw, usage = _call_commandcode(DEEPSEEK_MODEL, messages, max_tokens=8192, temperature=0.2)
     parsed = _extract_json(raw)
+    parsed["engine"] = eng
+    parsed["seed_instrument"] = seed
     clean_cfg, clamped = vcs.validate_and_clamp(parsed)
     return clean_cfg, clamped, usage
 
 
-def run_teacher_loop(song, keyboard, stem, max_iters=3, apply=False):
+def run_teacher_loop(song, keyboard, stem, max_iters=3, apply=False,
+                     initial_engine="anchor_sfz", initial_seed="none"):
     """Execute the closed-loop teacher optimization for one (song, keyboard, stem)."""
+    import copy
     slug = tone_paths.song_slug(song)
     kb_ascii = tone_paths.ascii_keyboard(vcs._KB_MAP.get(keyboard, keyboard))
     run_root = os.path.join(_cache_env.WORKSPACE, "ai_trainer", "runs", slug, f"{kb_ascii}_{stem}")
@@ -177,7 +195,18 @@ def run_teacher_loop(song, keyboard, stem, max_iters=3, apply=False):
     trajectory = []
     best_idx = 0
     best_entry = None
-    current_cfg = vcs.DEFAULT_CONFIG
+    current_cfg = copy.deepcopy(vcs.DEFAULT_CONFIG)
+    current_cfg["engine"] = initial_engine
+    current_cfg["seed_instrument"] = initial_seed
+    if initial_engine == "seed_sfz" and os.path.isfile(vcs.SEED_REGISTRY_PATH):
+        reg = json.load(open(vcs.SEED_REGISTRY_PATH, encoding="utf-8"))
+        if initial_seed in reg:
+            info = reg[initial_seed]
+            current_cfg["sfz"]["cutoff_hz"] = info["default_cutoff_hz"]
+            current_cfg["sfz"]["ampeg_attack"] = info["default_attack"]
+            current_cfg["sfz"]["ampeg_release"] = info["default_release"]
+            if initial_seed in ("violin", "flute", "saxophone"):
+                current_cfg["sfz"]["lfo_vibrato_cents"] = 6.0
     locked_clean_wav = None
     locked_anchors = None
 
@@ -266,13 +295,15 @@ def run_teacher_loop(song, keyboard, stem, max_iters=3, apply=False):
             entry["deepseek_usage"] = ds_usage
             current_cfg = next_cfg
 
-    # Export winning SFZ + samples to pilot directory
+    # Export winning SFZ (+ samples if anchor_sfz) to pilot directory
     pilot_dir = os.path.join(_cache_env.WORKSPACE, "ai_trainer", "pilot", slug, kb_ascii)
     os.makedirs(pilot_dir, exist_ok=True)
     pilot_samples = os.path.join(pilot_dir, "samples")
+    src_samples = os.path.join(os.path.dirname(best_entry["sfz_path"]), "samples")
     if os.path.isdir(pilot_samples):
         shutil.rmtree(pilot_samples)
-    shutil.copytree(os.path.join(os.path.dirname(best_entry["sfz_path"]), "samples"), pilot_samples)
+    if os.path.isdir(src_samples):
+        shutil.copytree(src_samples, pilot_samples)
     pilot_sfz = os.path.join(pilot_dir, os.path.basename(best_entry["sfz_path"]))
     shutil.copy2(best_entry["sfz_path"], pilot_sfz)
     pilot_wav = os.path.join(pilot_dir, "audition.wav")
@@ -303,7 +334,8 @@ def run_teacher_loop(song, keyboard, stem, max_iters=3, apply=False):
         dst_samp = os.path.join(target_dir, "samples")
         if os.path.isdir(dst_samp):
             shutil.rmtree(dst_samp)
-        shutil.copytree(pilot_samples, dst_samp)
+        if os.path.isdir(pilot_samples):
+            shutil.copytree(pilot_samples, dst_samp)
 
     return summary
 
@@ -314,10 +346,16 @@ if __name__ == "__main__":
     ap.add_argument("--keyboard", default="left", choices=["right", "left", "pedal", "右手", "左手", "脚"])
     ap.add_argument("--stem", default="guitar")
     ap.add_argument("--max-iters", type=int, default=3)
+    ap.add_argument("--engine", default="anchor_sfz", choices=["anchor_sfz", "seed_sfz"])
+    ap.add_argument("--seed-instrument", default="none")
     ap.add_argument("--apply", action="store_true", help="Also copy winning SFZ to workspace/tone/")
     args = ap.parse_args()
 
-    res = run_teacher_loop(args.song, args.keyboard, args.stem, max_iters=args.max_iters, apply=args.apply)
+    res = run_teacher_loop(
+        args.song, args.keyboard, args.stem,
+        max_iters=args.max_iters, apply=args.apply,
+        initial_engine=args.engine, initial_seed=args.seed_instrument,
+    )
     print(json.dumps({
         "song": res["song"],
         "keyboard": res["keyboard"],
