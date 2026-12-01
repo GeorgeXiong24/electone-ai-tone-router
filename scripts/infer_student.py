@@ -51,7 +51,7 @@ def _find_stem(stem_dir, name):
     return None
 
 
-def run_inference(song, ckpt_path=DEFAULT_CKPT):
+def run_inference(song, ckpt_path=DEFAULT_CKPT, report_prefix="phase12"):
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     feat_mean = ckpt["feat_mean"]
     feat_std = ckpt["feat_std"]
@@ -68,12 +68,13 @@ def run_inference(song, ckpt_path=DEFAULT_CKPT):
 
     slug = tone_paths.song_slug(song)
     report_dir = os.path.join(_cache_env.WORKSPACE, "ai_trainer", "reports", slug)
-    if os.path.isdir(report_dir):
-        for item in os.listdir(report_dir):
-            p = os.path.join(report_dir, item)
-            if os.path.isdir(p):
+    sub_base = report_dir if report_prefix == "phase12" else os.path.join(report_dir, report_prefix)
+    if os.path.isdir(sub_base):
+        for item in os.listdir(sub_base):
+            p = os.path.join(sub_base, item)
+            if os.path.isdir(p) and item not in ("phase13",):
                 shutil.rmtree(p, ignore_errors=True)
-    os.makedirs(report_dir, exist_ok=True)
+    os.makedirs(sub_base, exist_ok=True)
 
     stem_inventory = []
     results = []
@@ -120,7 +121,7 @@ def run_inference(song, ckpt_path=DEFAULT_CKPT):
             "status": "active", "keyboard": kb,
         })
 
-        out_sub = os.path.join(report_dir, stem)
+        out_sub = os.path.join(sub_base, stem)
         os.makedirs(out_sub, exist_ok=True)
 
         clean_rep = stem_cleaner.clean_stem(
@@ -167,7 +168,7 @@ def run_inference(song, ckpt_path=DEFAULT_CKPT):
 
     # Vocal-Pop Right-Hand Prior: if right hand has no usable melodic stem & vocals are active -> Piano
     if "right" not in assigned_keyboards and vocals_active:
-        out_sub = os.path.join(report_dir, "right_piano")
+        out_sub = os.path.join(sub_base, "right_piano")
         os.makedirs(out_sub, exist_ok=True)
         piano_cfg = copy.deepcopy(vcs.DEFAULT_CONFIG)
         piano_cfg["engine"] = "seed_sfz"
@@ -199,11 +200,14 @@ def run_inference(song, ckpt_path=DEFAULT_CKPT):
         })
 
     train_metrics = {}
-    if os.path.isfile(DEFAULT_METRICS):
+    cand_metrics = ckpt_path.replace(".pt", "_metrics.json")
+    if os.path.isfile(cand_metrics):
+        train_metrics = json.load(open(cand_metrics, encoding="utf-8"))
+    elif os.path.isfile(DEFAULT_METRICS):
         train_metrics = json.load(open(DEFAULT_METRICS, encoding="utf-8"))
 
-    report_json_path = os.path.join(report_dir, "phase12_report.json")
-    report_md_path = os.path.join(report_dir, "phase12_report.md")
+    report_json_path = os.path.join(report_dir, f"{report_prefix}_report.json")
+    report_md_path = os.path.join(report_dir, f"{report_prefix}_report.md")
 
     payload = {
         "song": song,
@@ -266,8 +270,9 @@ def run_inference(song, ckpt_path=DEFAULT_CKPT):
 
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser(description="Run Phase 1.2 Student Model inference and generate report.")
+    ap = argparse.ArgumentParser(description="Run Student Model inference and generate report.")
     ap.add_argument("--song", required=True)
     ap.add_argument("--checkpoint", default=DEFAULT_CKPT)
+    ap.add_argument("--report-prefix", default="phase12")
     args = ap.parse_args()
-    run_inference(args.song, args.checkpoint)
+    run_inference(args.song, args.checkpoint, report_prefix=args.report_prefix)
