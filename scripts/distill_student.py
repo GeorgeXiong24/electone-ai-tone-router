@@ -1,4 +1,5 @@
 """Hybrid Preference Distillation on RTX 5070 (Phase 1.3)."""
+import argparse
 import glob
 import json
 import os
@@ -18,7 +19,7 @@ CKPT_12 = os.path.join(_cache_env.WORKSPACE, "ai_trainer", "models", "student_ph
 CKPT_13 = os.path.join(_cache_env.WORKSPACE, "ai_trainer", "models", "student_phase13.pt")
 METRICS_13 = os.path.join(_cache_env.WORKSPACE, "ai_trainer", "models", "student_phase13_metrics.json")
 NPZ_PATH = os.path.join(_cache_env.WORKSPACE, "ai_trainer", "datasets", "synthetic_phase12.npz")
-TRAJ_GLOB = os.path.join(_cache_env.WORKSPACE, "ai_trainer", "trajectories", "*", "*_trajectory.json")
+DEFAULT_TRAJ_DIR = os.path.join(_cache_env.WORKSPACE, "ai_trainer", "trajectories")
 
 
 def _extract_multi_windows(wav_path, sr=22050, n_win=3):
@@ -28,7 +29,6 @@ def _extract_multi_windows(wav_path, sr=22050, n_win=3):
     win = int(4.5 * sr)
     if len(y) <= win:
         return [af.extract_features(y, sr=sr)]
-    # Pick top n_win non-overlapping highest-RMS windows
     hop = int(2.0 * sr)
     cands = []
     for i in range(0, len(y) - win + 1, hop):
@@ -46,78 +46,150 @@ def _extract_multi_windows(wav_path, sr=22050, n_win=3):
     return [af.extract_features(y[i:i + win], sr=sr) for i in chosen]
 
 
-def load_real_trajectories(feat_mean, feat_std):
-    win_X, win_ys, win_yp = [], [], []
-    pref_X, pref_w, pref_l = [], [], []
-    n_traj = 0
+def load_real_trajectories(feat_mean, feat_std, traj_dirs):
+    primary_docs = {}
+    all_docs = []
+    for d_idx, tdir in enumerate(traj_dirs):
+        tglob = os.path.join(tdir, "*", "*_trajectory.json")
+        for tp in sorted(glob.glob(tglob)):
+            try:
+                d = json.load(open(tp, encoding="utf-8"))
+            except Exception:
+                continue
+            traj = d.get("trajectory", [])
+            if not traj:
+                continue
+            w_idx = int(d.get("winner_idx", 0))
+            win_entry = traj[w_idx]
+            cfg = win_entry.get("config", {})
+            if cfg.get("engine") != "seed_sfz":
+                continue
+            seed_name = cfg.get("seed_instrument", "none")
+            if seed_name not in sm.SEED_TO_IDX:
+                continue
+            cleaned_wav = win_entry.get("cleaned_wav")
+            if not cleaned_wav or not os.path.isfile(cleaned_wav):
+                continue
 
-    for tp in sorted(glob.glob(TRAJ_GLOB)):
-        try:
-            d = json.load(open(tp, encoding="utf-8"))
-        except Exception:
-            continue
-        traj = d.get("trajectory", [])
-        if not traj:
-            continue
+            all_docs.append(d)
+            key = (d.get("song", ""), d.get("keyboard", ""), d.get("stem", ""))
+            rank = (
+                1 if d.get("converged") else 0,
+                float(d.get("best_match_score", 0.0)),
+                float(d.get("best_local_score", 0.0)),
+                d_idx,
+            )
+            if key not in primary_docs or rank > primary_docs[key][0]:
+                primary_docs[key] = (rank, d)
+
+    keys = sorted(primary_docs.keys())
+    rng = np.random.default_rng(42)
+    perm = rng.permutation(len(keys))
+    n_val = max(1, int(round(0.15 * len(keys)))) if len(keys) >= 6 else 0
+    val_keys = {keys[i] for i in perm[:n_val]}
+
+    # Cache extracted features by cleaned_wav path
+    feat_cache = {}
+
+    def get_feats(wav_path):
+        if wav_path not in feat_cache:
+            feat_cache[wav_path] = _extract_multi_windows(wav_path, n_win=3)
+        return feat_cache[wav_path]
+
+    tr_X, tr_ys, tr_yp, tr_w = [], [], [], []
+    va_X, va_ys, va_yp = [], [], []
+    for key in keys:
+        d = primary_docs[key][1]
+        traj = d["trajectory"]
         w_idx = int(d.get("winner_idx", 0))
         win_entry = traj[w_idx]
-        cfg = win_entry.get("config", {})
-        if cfg.get("engine") != "seed_sfz":
-            continue
-        seed_name = cfg.get("seed_instrument", "none")
-        if seed_name not in sm.SEED_TO_IDX:
-            continue
-        cleaned_wav = win_entry.get("cleaned_wav")
-        if not cleaned_wav or not os.path.isfile(cleaned_wav):
-            continue
-
-        n_traj += 1
+        cfg = win_entry["config"]
+        seed_name = cfg["seed_instrument"]
         kb_oh = sm.KB_TO_OH.get(d.get("keyboard", "right"), sm.KB_TO_OH["right"])
         ys = sm.SEED_TO_IDX[seed_name]
         yp_win = sm.encode_params(cfg["sfz"], seed_name)
+        q_weight = 1.6 if d.get("converged") else max(0.5, 0.4 + 0.1 * float(d.get("best_match_score", 0.0)))
 
-        feats = _extract_multi_windows(cleaned_wav, n_win=3)
-        for feat in feats:
-            xn = (feat - feat_mean) / feat_std
-            xin = np.concatenate([xn, kb_oh]).astype(np.float32)
-            win_X.append(xin)
-            win_ys.append(ys)
-            win_yp.append(yp_win)
+        feats = get_feats(win_entry["cleaned_wav"])
+        if key in val_keys:
+            xn = (feats[0] - feat_mean) / feat_std
+            va_X.append(np.concatenate([xn, kb_oh]).astype(np.float32))
+            va_ys.append(ys)
+            va_yp.append(yp_win)
+        else:
+            for feat in feats:
+                xn = (feat - feat_mean) / feat_std
+                tr_X.append(np.concatenate([xn, kb_oh]).astype(np.float32))
+                tr_ys.append(ys)
+                tr_yp.append(yp_win)
+                tr_w.append(q_weight)
 
-        # Preference pairs: winner vs any non-winning iteration
+    # Harvest parameter and cross-seed preference pairs from all trajectories (excluding val_keys)
+    pref_X, pref_w, pref_l = [], [], []
+    spref_X, spref_w, spref_l = [], [], []
+    for d in all_docs:
+        key = (d.get("song", ""), d.get("keyboard", ""), d.get("stem", ""))
+        if key in val_keys:
+            continue
+        traj = d["trajectory"]
+        w_idx = int(d.get("winner_idx", 0))
+        win_entry = traj[w_idx]
+        cfg = win_entry["config"]
+        seed_name = cfg["seed_instrument"]
+        kb_oh = sm.KB_TO_OH.get(d.get("keyboard", "right"), sm.KB_TO_OH["right"])
+        ys_win = sm.SEED_TO_IDX[seed_name]
+        yp_win = sm.encode_params(cfg["sfz"], seed_name)
+        feats = get_feats(win_entry["cleaned_wav"])
+        xn = (feats[0] - feat_mean) / feat_std
+        xin = np.concatenate([xn, kb_oh]).astype(np.float32)
+
         for idx_i, entry in enumerate(traj):
             if idx_i == w_idx:
                 continue
             l_cfg = entry.get("config", {})
-            if l_cfg.get("seed_instrument") != seed_name:
+            l_seed = l_cfg.get("seed_instrument", "none")
+            if l_seed not in sm.SEED_TO_IDX:
                 continue
-            yp_lose = sm.encode_params(l_cfg["sfz"], seed_name)
-            if np.linalg.norm(yp_win - yp_lose) < 1e-4:
-                continue
-            xn = (feats[0] - feat_mean) / feat_std
-            xin = np.concatenate([xn, kb_oh]).astype(np.float32)
-            pref_X.append(xin)
-            pref_w.append(yp_win)
-            pref_l.append(yp_lose)
+            if l_seed == seed_name:
+                yp_lose = sm.encode_params(l_cfg["sfz"], seed_name)
+                if np.linalg.norm(yp_win - yp_lose) < 1e-4:
+                    continue
+                pref_X.append(xin)
+                pref_w.append(yp_win)
+                pref_l.append(yp_lose)
+            else:
+                spref_X.append(xin)
+                spref_w.append(ys_win)
+                spref_l.append(sm.SEED_TO_IDX[l_seed])
 
     return {
-        "n_traj": n_traj,
-        "win_X": np.stack(win_X).astype(np.float32) if win_X else np.zeros((0, 87), dtype=np.float32),
-        "win_ys": np.array(win_ys, dtype=np.int64),
-        "win_yp": np.stack(win_yp).astype(np.float32) if win_yp else np.zeros((0, 8), dtype=np.float32),
+        "n_traj": len(keys),
+        "n_val_traj": len(val_keys),
+        "tr_X": np.stack(tr_X).astype(np.float32) if tr_X else np.zeros((0, 87), dtype=np.float32),
+        "tr_ys": np.array(tr_ys, dtype=np.int64),
+        "tr_yp": np.stack(tr_yp).astype(np.float32) if tr_yp else np.zeros((0, 8), dtype=np.float32),
+        "tr_w": np.array(tr_w, dtype=np.float32),
+        "va_X": np.stack(va_X).astype(np.float32) if va_X else np.zeros((0, 87), dtype=np.float32),
+        "va_ys": np.array(va_ys, dtype=np.int64),
+        "va_yp": np.stack(va_yp).astype(np.float32) if va_yp else np.zeros((0, 8), dtype=np.float32),
         "pref_X": np.stack(pref_X).astype(np.float32) if pref_X else np.zeros((0, 87), dtype=np.float32),
         "pref_w": np.stack(pref_w).astype(np.float32) if pref_w else np.zeros((0, 8), dtype=np.float32),
         "pref_l": np.stack(pref_l).astype(np.float32) if pref_l else np.zeros((0, 8), dtype=np.float32),
+        "spref_X": np.stack(spref_X).astype(np.float32) if spref_X else np.zeros((0, 87), dtype=np.float32),
+        "spref_w": np.array(spref_w, dtype=np.int64),
+        "spref_l": np.array(spref_l, dtype=np.int64),
     }
 
 
-def main(epochs=120, lr=5e-4):
+def main(base_ckpt=CKPT_12, out_ckpt=CKPT_13, metrics_out=METRICS_13,
+         traj_dirs=None, epochs=160, lr=4e-4):
     t0 = time.perf_counter()
-    ckpt = torch.load(CKPT_12, map_location="cpu", weights_only=False)
+    traj_dirs = traj_dirs or [DEFAULT_TRAJ_DIR]
+    ckpt = torch.load(base_ckpt, map_location="cpu", weights_only=False)
     feat_mean, feat_std = ckpt["feat_mean"], ckpt["feat_std"]
     seed_vocab = ckpt["seed_vocab"]
+    hidden = int(ckpt.get("hidden", 384))
 
-    # Synthetic replay + val split (matching train_student.py split)
     syn = np.load(NPZ_PATH)
     X_raw, y_seed, y_params, kb_role = syn["X"], syn["y_seed"], syn["y_params"], syn["kb_role"]
     rng = np.random.default_rng(42)
@@ -141,42 +213,69 @@ def main(epochs=120, lr=5e-4):
 
     X_syn_va = torch.from_numpy(build_in(val_idx))
     ys_syn_va = torch.from_numpy(y_seed[val_idx].astype(np.int64))
-    yp_syn_va = torch.from_numpy(y_params[val_idx].astype(np.float32))
 
-    real = load_real_trajectories(feat_mean, feat_std)
-    print(f"Loaded {real['n_traj']} seed_sfz trajectories -> {len(real['win_X'])} real samples, {len(real['pref_X'])} pref pairs", flush=True)
-    if len(real["win_X"]) == 0:
+    real = load_real_trajectories(feat_mean, feat_std, traj_dirs)
+    print(
+        f"Loaded {real['n_traj']} unique trajectories (val={real['n_val_traj']}) -> "
+        f"{len(real['tr_X'])} real train samples, {len(real['pref_X'])} param pref pairs, "
+        f"{len(real['spref_X'])} cross-seed pref pairs",
+        flush=True,
+    )
+    if len(real["tr_X"]) == 0:
         raise RuntimeError("No real seed_sfz trajectories found for distillation")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = sm.VoiceConfigStudent(in_dim=87, n_seeds=len(seed_vocab), n_params=len(sm.PARAM_NAMES)).to(device)
+    model = sm.VoiceConfigStudent(
+        in_dim=87, n_seeds=len(seed_vocab), n_params=len(sm.PARAM_NAMES), hidden=hidden
+    ).to(device)
     model.load_state_dict(ckpt["model_state"])
 
     ce_loss = nn.CrossEntropyLoss()
+    ce_none = nn.CrossEntropyLoss(reduction="none")
     reg_loss = nn.SmoothL1Loss()
+    reg_none = nn.SmoothL1Loss(reduction="none")
 
-    X_r = torch.from_numpy(real["win_X"]).to(device)
-    ys_r = torch.from_numpy(real["win_ys"]).to(device)
-    yp_r = torch.from_numpy(real["win_yp"]).to(device)
+    X_r = torch.from_numpy(real["tr_X"]).to(device)
+    ys_r = torch.from_numpy(real["tr_ys"]).to(device)
+    yp_r = torch.from_numpy(real["tr_yp"]).to(device)
+    w_r = torch.from_numpy(real["tr_w"]).to(device)
+
+    has_rval = len(real["va_X"]) > 0
+    if has_rval:
+        X_rv = torch.from_numpy(real["va_X"]).to(device)
+        ys_rv = torch.from_numpy(real["va_ys"]).to(device)
+        yp_rv = torch.from_numpy(real["va_yp"]).to(device)
+
     has_pref = len(real["pref_X"]) > 0
     if has_pref:
         Xp = torch.from_numpy(real["pref_X"]).to(device)
         pw = torch.from_numpy(real["pref_w"]).to(device)
         pl = torch.from_numpy(real["pref_l"]).to(device)
 
-    # Measure Phase 1.2 baseline real-song MAE before distillation
+    has_spref = len(real["spref_X"]) > 0
+    if has_spref:
+        Xsp = torch.from_numpy(real["spref_X"]).to(device)
+        spw = torch.from_numpy(real["spref_w"]).to(device)
+        spl = torch.from_numpy(real["spref_l"]).to(device)
+
     model.eval()
     with torch.no_grad():
-        _, pre_p = model(X_r)
+        pre_s, pre_p = model(X_r)
         pre_real_mae = float(torch.abs(pre_p - yp_r).mean().item())
         vs_log, _ = model(X_syn_va.to(device))
         pre_syn_acc = float((vs_log.argmax(dim=1) == ys_syn_va.to(device)).float().mean().item()) * 100.0
+        if has_rval:
+            rvs_log, rvp = model(X_rv)
+            pre_rval_acc = float((rvs_log.argmax(dim=1) == ys_rv).float().mean().item()) * 100.0
+            pre_rval_mae = float(torch.abs(rvp - yp_rv).mean().item())
+        else:
+            pre_rval_acc, pre_rval_mae = 0.0, pre_real_mae
 
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
     syn_loader = DataLoader(TensorDataset(X_syn_tr, ys_syn_tr, yp_syn_tr), batch_size=64, shuffle=True)
 
-    best_real_mae = float("inf")
+    best_score = float("inf")
     best_state = None
     best_stats = {}
 
@@ -185,15 +284,14 @@ def main(epochs=120, lr=5e-4):
         for bx, bys, byp in syn_loader:
             bx, bys, byp = bx.to(device), bys.to(device), byp.to(device)
             opt.zero_grad()
-            # 1. Synthetic replay loss (prevents catastrophic forgetting)
             s_log, p_pred = model(bx)
             loss_syn = ce_loss(s_log, bys) + 2.0 * reg_loss(p_pred, byp)
 
-            # 2. Real-song winning trajectory loss
             sr_log, pr_pred = model(X_r)
-            loss_real = ce_loss(sr_log, ys_r) + 2.5 * reg_loss(pr_pred, yp_r)
+            l_ce = ce_none(sr_log, ys_r)
+            l_reg = reg_none(pr_pred, yp_r).mean(dim=1)
+            loss_real = torch.mean(w_r * (l_ce + 2.5 * l_reg))
 
-            # 3. Preference Margin Ranking loss (closer to winner than loser)
             loss_pref = torch.tensor(0.0, device=device)
             if has_pref:
                 _, pp = model(Xp)
@@ -201,54 +299,98 @@ def main(epochs=120, lr=5e-4):
                 d_lose = torch.mean(torch.abs(pp - pl), dim=1)
                 loss_pref = torch.mean(torch.relu(d_win - d_lose + 0.05))
 
-            loss = 1.0 * loss_syn + 4.0 * loss_real + 1.5 * loss_pref
+            loss_spref = torch.tensor(0.0, device=device)
+            if has_spref:
+                sp_log, _ = model(Xsp)
+                win_logit = sp_log.gather(1, spw.unsqueeze(1)).squeeze(1)
+                lose_logit = sp_log.gather(1, spl.unsqueeze(1)).squeeze(1)
+                loss_spref = torch.mean(torch.relu(1.5 - (win_logit - lose_logit)))
+
+            loss = 1.0 * loss_syn + 4.0 * loss_real + 1.5 * loss_pref + 1.5 * loss_spref
             loss.backward()
             opt.step()
         sched.step()
 
         model.eval()
         with torch.no_grad():
-            vs_log, vp_pred = model(X_syn_va.to(device))
+            vs_log, _ = model(X_syn_va.to(device))
             syn_acc = float((vs_log.argmax(dim=1) == ys_syn_va.to(device)).float().mean().item()) * 100.0
             _, pr_eval = model(X_r)
             real_mae = float(torch.abs(pr_eval - yp_r).mean().item())
+            if has_rval:
+                rvs_log, rvp = model(X_rv)
+                rval_acc = float((rvs_log.argmax(dim=1) == ys_rv).float().mean().item()) * 100.0
+                rval_mae = float(torch.abs(rvp - yp_rv).mean().item())
+                sel_metric = 0.5 * rval_mae + 0.5 * real_mae
+            else:
+                rval_acc, rval_mae = 0.0, real_mae
+                sel_metric = real_mae
 
-        if syn_acc >= 95.0 and real_mae < best_real_mae:
-            best_real_mae = real_mae
+        if syn_acc >= 95.0 and sel_metric < best_score:
+            best_score = sel_metric
             best_state = {k: v.detach().cpu() for k, v in model.state_dict().items()}
             best_stats = {
                 "best_epoch": ep,
                 "post_syn_val_acc_pct": round(syn_acc, 2),
                 "post_real_param_mae_norm": round(real_mae, 4),
+                "post_real_val_seed_acc_pct": round(rval_acc, 2),
+                "post_real_val_param_mae_norm": round(rval_mae, 4),
             }
 
-        if ep % 30 == 0 or ep == epochs:
-            print(f"  epoch {ep:3d}/{epochs} | syn_val_acc={syn_acc:.1f}% | real_mae={real_mae:.4f}", flush=True)
+        if ep % 40 == 0 or ep == epochs:
+            print(
+                f"  epoch {ep:3d}/{epochs} | syn_acc={syn_acc:.1f}% | "
+                f"real_mae={real_mae:.4f} | rval_acc={rval_acc:.1f}% rval_mae={rval_mae:.4f}",
+                flush=True,
+            )
 
+    os.makedirs(os.path.dirname(os.path.abspath(out_ckpt)), exist_ok=True)
     torch.save({
         "model_state": best_state or {k: v.detach().cpu() for k, v in model.state_dict().items()},
         "feat_mean": feat_mean,
         "feat_std": feat_std,
         "seed_vocab": seed_vocab,
         "param_names": sm.PARAM_NAMES,
+        "hidden": hidden,
         "stats": best_stats,
-    }, CKPT_13)
+    }, out_ckpt)
 
     metrics = {
         "device": str(device),
+        "base_ckpt": os.path.basename(base_ckpt),
         "n_trajectories": real["n_traj"],
-        "n_real_samples": int(len(real["win_X"])),
+        "n_val_trajectories": real["n_val_traj"],
+        "n_real_samples": int(len(real["tr_X"])),
         "n_pref_pairs": int(len(real["pref_X"])),
+        "n_cross_seed_pref_pairs": int(len(real["spref_X"])),
         "pre_syn_val_acc_pct": round(pre_syn_acc, 2),
         "pre_real_param_mae_norm": round(pre_real_mae, 4),
+        "pre_real_val_seed_acc_pct": round(pre_rval_acc, 2),
+        "pre_real_val_param_mae_norm": round(pre_rval_mae, 4),
         **best_stats,
         "elapsed_s": round(time.perf_counter() - t0, 2),
-        "checkpoint": os.path.abspath(CKPT_13),
+        "checkpoint": os.path.abspath(out_ckpt),
     }
-    with open(METRICS_13, "w", encoding="utf-8") as f:
+    with open(metrics_out, "w", encoding="utf-8") as f:
         json.dump(metrics, f, ensure_ascii=False, indent=2)
     print(json.dumps(metrics, indent=2))
 
 
 if __name__ == "__main__":
-    main()
+    ap = argparse.ArgumentParser(description="Distill VoiceConfigStudent on real teacher trajectories.")
+    ap.add_argument("--base-ckpt", default=CKPT_12)
+    ap.add_argument("--out-ckpt", default=CKPT_13)
+    ap.add_argument("--metrics-out", default=METRICS_13)
+    ap.add_argument("--traj-dirs", default=DEFAULT_TRAJ_DIR)
+    ap.add_argument("--epochs", type=int, default=160)
+    ap.add_argument("--lr", type=float, default=4e-4)
+    args = ap.parse_args()
+    dirs = [d.strip() for d in args.traj_dirs.split(",") if d.strip()]
+    main(
+        base_ckpt=args.base_ckpt,
+        out_ckpt=args.out_ckpt,
+        metrics_out=args.metrics_out,
+        traj_dirs=dirs,
+        epochs=args.epochs,
+        lr=args.lr,
+    )

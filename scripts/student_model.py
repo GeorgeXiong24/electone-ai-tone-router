@@ -52,7 +52,7 @@ def _effective_bounds(param_name, seed_name):
         else:
             lo = max(lo, 1500.0)
     elif param_name in ("eq1_db", "eq2_db", "eq3_db"):
-        lo, hi = -3.0, 3.0
+        lo, hi = -4.5, 4.5
         if seed_name in ("violin", "flute"):
             if param_name == "eq3_db":
                 lo = -1.5
@@ -115,9 +115,9 @@ class _ResBlock(nn.Module):
 
 
 class VoiceConfigStudent(nn.Module):
-    """Compact MLP predicting seed_instrument logits + normalized SFZ parameters."""
+    """Compact MLP predicting seed_instrument logits + seed-conditioned normalized SFZ parameters."""
 
-    def __init__(self, in_dim=87, n_seeds=len(SEED_VOCAB), n_params=len(PARAM_NAMES), hidden=256):
+    def __init__(self, in_dim=87, n_seeds=len(SEED_VOCAB), n_params=len(PARAM_NAMES), hidden=384):
         super().__init__()
         self.stem = nn.Sequential(
             nn.LayerNorm(in_dim),
@@ -127,13 +127,15 @@ class VoiceConfigStudent(nn.Module):
         self.blocks = nn.Sequential(
             _ResBlock(hidden, dropout=0.15),
             _ResBlock(hidden, dropout=0.15),
+            _ResBlock(hidden, dropout=0.15),
         )
         self.norm = nn.LayerNorm(hidden)
         self.seed_head = nn.Linear(hidden, n_seeds)
-        self.param_head = nn.Linear(hidden, n_params)
+        self.param_head = nn.Linear(hidden + n_seeds, n_params)
 
     def forward(self, x):
         h = self.norm(self.blocks(self.stem(x)))
         seed_logits = self.seed_head(h)
-        param_pred = torch.sigmoid(self.param_head(h))
+        seed_probs = torch.softmax(seed_logits, dim=-1)
+        param_pred = torch.sigmoid(self.param_head(torch.cat([h, seed_probs], dim=-1)))
         return seed_logits, param_pred

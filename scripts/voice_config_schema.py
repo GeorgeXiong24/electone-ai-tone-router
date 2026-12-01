@@ -137,8 +137,8 @@ def validate_and_clamp(cfg):
             clamped.append("sfz.cutoff_hz (anti-muffle)")
         for eq_k in ("eq1_db", "eq2_db", "eq3_db"):
             v = out["sfz"][eq_k]
-            if v < -3.0 or v > 3.0:
-                out["sfz"][eq_k] = float(np.clip(v, -3.0, 3.0))
+            if v < -4.5 or v > 4.5:
+                out["sfz"][eq_k] = float(np.clip(v, -4.5, 4.5))
                 clamped.append(f"sfz.{eq_k} (seed-bounds)")
         if out["seed_instrument"] in ("violin", "flute"):
             if out["sfz"]["eq3_db"] < -1.5:

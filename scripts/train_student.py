@@ -128,6 +128,7 @@ def main(epochs=180, batch_size=64, lr=2e-3):
         "feat_std": feat_std,
         "seed_vocab": sm.SEED_VOCAB,
         "param_names": sm.PARAM_NAMES,
+        "hidden": 384,
         "stats": best_stats,
     }, CKPT_PATH)
 

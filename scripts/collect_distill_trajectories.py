@@ -1,6 +1,7 @@
 """Collect Student-initiated real-song teacher trajectories for Phase 1.3 distillation."""
 import argparse
 import concurrent.futures
+import glob
 import json
 import os
 import sys
@@ -24,16 +25,15 @@ def _default_ckpt():
     return CKPT_13 if os.path.isfile(CKPT_13) else CKPT_12
 
 
-def _has_seed_trajectory(song, kb, stem):
+def _has_deep_trajectory(song, kb, stem, traj_root):
     slug = tone_paths.song_slug(song)
     kb_ascii = tone_paths.ascii_keyboard(tl.vcs._KB_MAP.get(kb, kb))
-    p = os.path.join(TRAJ_ROOT, slug, f"{kb_ascii}_{stem}_trajectory.json")
+    p = os.path.join(traj_root, slug, f"{kb_ascii}_{stem}_trajectory.json")
     if not os.path.isfile(p):
         return False
     try:
         d = json.load(open(p, encoding="utf-8"))
-        traj = d.get("trajectory", [])
-        return len(traj) >= 2 and traj[0].get("config", {}).get("engine") == "seed_sfz"
+        return d.get("protocol") == "deep_until_accepted_v2"
     except Exception:
         return False
 
@@ -51,52 +51,127 @@ def _predict_student_cfg(model, feat_mean, feat_std, seed_vocab, device, wav_pat
     return pred_seed, cfg
 
 
-def main(max_new=28, max_iters=2, workers=3, ckpt_path=None):
+def _summarize_collection(traj_root):
+    files = sorted(glob.glob(os.path.join(traj_root, "*", "*_trajectory.json")))
+    docs = []
+    for fp in files:
+        try:
+            d = json.load(open(fp, encoding="utf-8"))
+            if d.get("protocol") == "deep_until_accepted_v2":
+                docs.append(d)
+        except Exception:
+            continue
+
+    n = len(docs)
+    if n == 0:
+        summary = {"total_stems": 0}
+    else:
+        conv = sum(1 for d in docs if d.get("converged"))
+        switches = sum(1 for d in docs if d.get("seed_switched"))
+        q_calls = sum(int(d.get("api_usage", {}).get("qwen_calls", 0)) for d in docs)
+        ds_calls = sum(int(d.get("api_usage", {}).get("deepseek_calls", 0)) for d in docs)
+        tot_tok = sum(int(d.get("api_usage", {}).get("total_tokens", 0)) for d in docs)
+        summary = {
+            "total_stems": n,
+            "converged_count": conv,
+            "convergence_rate_pct": round(100.0 * conv / n, 1),
+            "mean_iter0_match_score": round(float(np.mean([d.get("iter0_match_score", 0.0) for d in docs])), 2),
+            "mean_best_match_score": round(float(np.mean([d.get("best_match_score", 0.0) for d in docs])), 2),
+            "mean_iter0_local_score": round(float(np.mean([d.get("iter0_local_score", 0.0) for d in docs])), 2),
+            "mean_best_local_score": round(float(np.mean([d.get("best_local_score", 0.0) for d in docs])), 2),
+            "seed_switches_count": switches,
+            "total_qwen_calls": q_calls,
+            "total_deepseek_calls": ds_calls,
+            "total_tokens": tot_tok,
+        }
+    out_path = os.path.join(traj_root, "_collection_summary.json")
+    os.makedirs(traj_root, exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(summary, f, ensure_ascii=False, indent=2)
+    return summary, out_path
+
+
+def main(max_new=100, max_per_song=4, max_iters=6, accept_score=7.0,
+         workers=4, ckpt_path=None, traj_root=None, only_hardest=0):
+    traj_root = traj_root or TRAJ_ROOT
     ckpt_path = ckpt_path or _default_ckpt()
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     feat_mean, feat_std = ckpt["feat_mean"], ckpt["feat_std"]
     seed_vocab = ckpt["seed_vocab"]
+    hidden = int(ckpt.get("hidden", 384))
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = sm.VoiceConfigStudent(in_dim=87, n_seeds=len(seed_vocab), n_params=len(ckpt["param_names"])).to(device)
+    model = sm.VoiceConfigStudent(
+        in_dim=87, n_seeds=len(seed_vocab), n_params=len(ckpt["param_names"]), hidden=hidden
+    ).to(device)
     model.load_state_dict(ckpt["model_state"])
     model.eval()
-    print(f"Using student checkpoint: {os.path.basename(ckpt_path)}", flush=True)
+    print(f"Using student checkpoint: {os.path.basename(ckpt_path)} (hidden={hidden})", flush=True)
 
     stems_root = os.path.join(_cache_env.WORKSPACE, "stems")
     kb_map = {"bass": "pedal", "guitar": "left", "piano": "right", "other": "right"}
-
-    # Collect up to 2 distinct stems per song (e.g. main + secondary/bass), prioritizing p13b_* first
-    songs = sorted(
-        [s for s in os.listdir(stems_root) if os.path.isdir(os.path.join(stems_root, s)) and not s.startswith(".")],
-        key=lambda s: (0 if s.startswith("p13b_") else 1, s),
-    )
-
     candidates = []
-    for song in songs:
-        sdir = os.path.join(stems_root, song)
-        per_song = []
-        for stem in ("guitar", "piano", "other", "bass"):
+
+    if only_hardest and only_hardest > 0:
+        existing = []
+        for fp in sorted(glob.glob(os.path.join(TRAJ_ROOT, "*", "*_trajectory.json"))):
+            try:
+                d = json.load(open(fp, encoding="utf-8"))
+                if d.get("protocol") != "deep_until_accepted_v2":
+                    continue
+                existing.append((
+                    1 if d.get("converged") else 0,
+                    float(d.get("best_match_score", 0.0)),
+                    float(d.get("best_local_score", 0.0)),
+                    d["song"],
+                    d["keyboard"],
+                    d["stem"],
+                ))
+            except Exception:
+                continue
+        existing.sort()
+        for _conv, _ms, _ls, song, kb, stem in existing[:only_hardest]:
+            if _has_deep_trajectory(song, kb, stem, traj_root):
+                continue
+            sdir = os.path.join(stems_root, song)
             p = infs._find_stem(sdir, stem)
             if not p:
                 continue
-            rms_db, loud_pct = infs._stem_activity(p)
-            if rms_db <= -32.0 or loud_pct < 10.0:
-                continue
-            kb = kb_map[stem]
-            if _has_seed_trajectory(song, kb, stem):
-                continue
-            per_song.append((rms_db, song, kb, stem, p))
-        per_song.sort(reverse=True)  # loudest active stems first
-        for item in per_song[:2]:
-            rms_db, song, kb, stem, p = item
+            rms_db, _ = infs._stem_activity(p)
             force = "bass" if stem == "bass" else None
             pred_seed, stu_cfg = _predict_student_cfg(
                 model, feat_mean, feat_std, seed_vocab, device, p, kb, force_seed=force
             )
             candidates.append((song, kb, stem, rms_db, pred_seed, stu_cfg))
+    else:
+        songs = sorted(
+            [s for s in os.listdir(stems_root) if os.path.isdir(os.path.join(stems_root, s)) and not s.startswith(".")],
+            key=lambda s: (0 if s.startswith("p13b_") else 1, s),
+        )
+        for song in songs:
+            sdir = os.path.join(stems_root, song)
+            per_song = []
+            for stem in ("guitar", "piano", "other", "bass"):
+                p = infs._find_stem(sdir, stem)
+                if not p:
+                    continue
+                rms_db, loud_pct = infs._stem_activity(p)
+                if rms_db <= -32.0 or loud_pct < 10.0:
+                    continue
+                kb = kb_map[stem]
+                if _has_deep_trajectory(song, kb, stem, traj_root):
+                    continue
+                per_song.append((rms_db, song, kb, stem, p))
+            per_song.sort(reverse=True)
+            for item in per_song[:max_per_song]:
+                rms_db, song, kb, stem, p = item
+                force = "bass" if stem == "bass" else None
+                pred_seed, stu_cfg = _predict_student_cfg(
+                    model, feat_mean, feat_std, seed_vocab, device, p, kb, force_seed=force
+                )
+                candidates.append((song, kb, stem, rms_db, pred_seed, stu_cfg))
 
     targets = candidates[:max_new]
-    print(f"Prepared {len(targets)} Student-initiated targets (total available={len(candidates)}, workers={workers})", flush=True)
+    print(f"Prepared {len(targets)} targets (total available={len(candidates)}, workers={workers}, max_iters={max_iters}, accept_score={accept_score})", flush=True)
 
     def run_one(idx_item):
         idx, (song, kb, stem, rms_db, pred_seed, stu_cfg) = idx_item
@@ -109,6 +184,10 @@ def main(max_new=28, max_iters=2, workers=3, ckpt_path=None):
                 initial_engine="seed_sfz",
                 initial_seed=pred_seed,
                 initial_cfg=stu_cfg,
+                until_accepted=True,
+                accept_score=accept_score,
+                allow_seed_switch=True,
+                traj_root=traj_root,
             )
             return True
         except Exception as e:
@@ -126,14 +205,30 @@ def main(max_new=28, max_iters=2, workers=3, ckpt_path=None):
                 if ok:
                     done += 1
 
-    print(f"\nCollected {done}/{len(targets)} new Student-initiated seed_sfz trajectories.", flush=True)
+    print(f"\nCollected {done}/{len(targets)} new deep trajectories.", flush=True)
+    summary, sum_path = _summarize_collection(traj_root)
+    print(f"Collection summary saved to {sum_path}:", flush=True)
+    print(json.dumps(summary, indent=2), flush=True)
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Collect Student-initiated real-song teacher trajectories.")
-    ap.add_argument("--max-new", type=int, default=28)
-    ap.add_argument("--max-iters", type=int, default=2)
-    ap.add_argument("--workers", type=int, default=3)
+    ap.add_argument("--max-new", type=int, default=100)
+    ap.add_argument("--max-per-song", type=int, default=4)
+    ap.add_argument("--max-iters", type=int, default=6)
+    ap.add_argument("--accept-score", type=float, default=7.0)
+    ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--checkpoint", default=None)
+    ap.add_argument("--traj-root", default=None)
+    ap.add_argument("--only-hardest", type=int, default=0)
     args = ap.parse_args()
-    main(max_new=args.max_new, max_iters=args.max_iters, workers=args.workers, ckpt_path=args.checkpoint)
+    main(
+        max_new=args.max_new,
+        max_per_song=args.max_per_song,
+        max_iters=args.max_iters,
+        accept_score=args.accept_score,
+        workers=args.workers,
+        ckpt_path=args.checkpoint,
+        traj_root=args.traj_root,
+        only_hardest=args.only_hardest,
+    )

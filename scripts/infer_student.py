@@ -58,7 +58,10 @@ def run_inference(song, ckpt_path=DEFAULT_CKPT, report_prefix="phase12"):
     seed_vocab = ckpt["seed_vocab"]
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = sm.VoiceConfigStudent(in_dim=87, n_seeds=len(seed_vocab), n_params=len(ckpt["param_names"])).to(device)
+    model = sm.VoiceConfigStudent(
+        in_dim=87, n_seeds=len(seed_vocab), n_params=len(ckpt["param_names"]),
+        hidden=int(ckpt.get("hidden", 384)),
+    ).to(device)
     model.load_state_dict(ckpt["model_state"])
     model.eval()
 

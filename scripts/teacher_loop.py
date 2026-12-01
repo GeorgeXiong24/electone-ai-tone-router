@@ -6,11 +6,14 @@ and exporting the winning SFZ + samples under `workspace/ai_trainer/pilot/<slug>
 """
 import argparse
 import base64
+import http.client
 import json
 import os
 import re
 import shutil
+import ssl
 import sys
+import time
 import urllib.request
 import urllib.error
 
@@ -38,13 +41,15 @@ def _get_api_key():
 def _call_commandcode(model, messages, *, max_tokens=2048, temperature=0.2, timeout=150):
     import socket
     api_key = _get_api_key()
+    ssl_ctx = ssl.create_default_context()
+    ssl_ctx.options |= getattr(ssl, "OP_IGNORE_UNEXPECTED_EOF", 0)
     body = json.dumps({
         "model": model,
         "messages": messages,
         "max_tokens": max_tokens,
         "temperature": temperature,
     }).encode("utf-8")
-    for attempt in range(2):
+    for attempt in range(5):
         req = urllib.request.Request(
             COMMANDCODE_URL,
             data=body,
@@ -52,24 +57,30 @@ def _call_commandcode(model, messages, *, max_tokens=2048, temperature=0.2, time
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
                 "User-Agent": "curl/8.4.0",
+                "Connection": "close",
             },
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             break
-        except (TimeoutError, socket.timeout) as e:
-            if attempt == 0:
-                print(f"  [retry] {model} timed out ({timeout}s), retrying once...")
-                continue
-            raise
         except urllib.error.HTTPError as e:
             err_body = e.read().decode("utf-8", errors="replace")
-            if e.code in (502, 503, 504, 524) and attempt == 0:
-                print(f"  [retry] {model} HTTP {e.code}, retrying once...")
+            if e.code in (429, 500, 502, 503, 504, 520, 522, 524) and attempt < 4:
+                wait_s = min(20, 4 * (attempt + 1))
+                print(f"  [retry] {model} HTTP {e.code}, retrying in {wait_s}s...")
+                time.sleep(wait_s)
                 continue
             raise RuntimeError(f"CommandCode HTTP {e.code}: {err_body[:400]}") from e
+        except (TimeoutError, socket.timeout, urllib.error.URLError, ssl.SSLError,
+                http.client.HTTPException, ConnectionResetError, OSError) as e:
+            if attempt < 4:
+                wait_s = min(20, 4 * (attempt + 1))
+                print(f"  [retry] {model} network error ({type(e).__name__}), retrying in {wait_s}s...")
+                time.sleep(wait_s)
+                continue
+            raise
 
     msg = data["choices"][0]["message"]
     content = (msg.get("content") or "").strip()
@@ -92,24 +103,59 @@ def _extract_json(text):
     raise ValueError(f"Could not parse JSON from response: {text[:300]}")
 
 
+def _call_json_with_retry(model, messages, *, max_tokens, temperature=0.2):
+    last_err = None
+    for attempt in range(2):
+        raw, usage = _call_commandcode(model, messages, max_tokens=max_tokens, temperature=temperature)
+        try:
+            return _extract_json(raw), usage
+        except ValueError as e:
+            last_err = e
+            if attempt == 0:
+                print(f"  [retry] {model} JSON parse failed, retrying once...")
+                time.sleep(2)
+    raise last_err
+
+
 def _encode_png_data_uri(png_path):
     with open(png_path, "rb") as f:
         b64 = base64.b64encode(f.read()).decode("ascii")
     return f"data:image/png;base64,{b64}"
 
 
-def qwen_critique_absolute(png_path, metrics):
-    """Iteration 0: Qwen evaluates Reference (top) vs Candidate (bottom) + LTAS strip."""
+def qwen_critique_absolute(png_path, metrics, current_cfg=None):
+    """Qwen evaluates Reference (top) vs Candidate (middle) + LTAS delta strip (bottom)."""
+    cfg_block = ""
+    if current_cfg is not None:
+        cfg_summary = {
+            "engine": current_cfg.get("engine"),
+            "seed_instrument": current_cfg.get("seed_instrument"),
+            "sfz": current_cfg.get("sfz"),
+        }
+        cfg_block = f"Current Candidate VoiceConfig:\n{json.dumps(cfg_summary, indent=2)}\n\n"
+
     prompt = (
         "You are an expert acoustic & synthesizer sound-design critic.\n"
-        "Look at the diagnostic image:\n"
+        "Look closely at the diagnostic image:\n"
         "- Top spectrogram (40Hz-10kHz): Reference cleaned instrument stem.\n"
         "- Middle spectrogram (40Hz-10kHz): Candidate SFZ plugin render.\n"
         "- Bottom strip: Octave-band LTAS delta bars (orange=candidate too loud, blue=candidate too quiet).\n\n"
+        f"{cfg_block}"
         f"Local DSP metrics:\n{json.dumps(metrics, indent=2)}\n\n"
+        "Strictly evaluate whether the Candidate SFZ matches the Reference stem's instrument family, harmonic structure, "
+        "brightness, low-end balance, and envelope.\n"
+        "IMPORTANT: The Candidate SFZ plays a fixed standard audition phrase (different melody, notes, and rhythm than the Reference song stem). "
+        "Judge ONLY instrument identity, spectral balance (LTAS), brightness, harmonic structure, and note attack/release envelope — "
+        "do NOT penalize for different melody, notes, or rhythm!\n"
+        "Set \"accepted\": true when match_score >= 7.0 and the instrument family, spectral balance, brightness, "
+        "and envelope are a strong playable match for the reference stem.\n"
+        "Available seed instruments: [\"piano\", \"electric_piano\", \"acoustic_guitar\", \"bass\", \"violin\", \"flute\", \"saxophone\"].\n\n"
         "Return ONLY valid JSON with this exact schema:\n"
-        '{"defects": ["..."], "timbre_gap": "1-2 sentence summary", '
-        '"directions": ["brighter|darker|tighter_low_end|more_air|softer_attack|sharper_attack|longer_release|less_noise|more_bleed_clean"], '
+        '{"match_score": 0.0, "accepted": false, "seed_ok": true, '
+        '"recommended_seed": "piano|electric_piano|acoustic_guitar|bass|violin|flute|saxophone", '
+        '"defects": ["..."], "timbre_gap": "1-2 sentence summary", '
+        '"directions": ["brighter|darker|tighter_low_end|more_air|softer_attack|sharper_attack|longer_release|less_noise|switch_seed"], '
+        '"advice": "Concrete multi-sentence instructions for DeepSeek on exact SFZ/EQ/cutoff/envelope or seed_instrument changes to make them sound identical.", '
         '"confidence": 0.0}'
     )
     messages = [{
@@ -119,8 +165,7 @@ def qwen_critique_absolute(png_path, metrics):
             {"type": "image_url", "image_url": {"url": _encode_png_data_uri(png_path)}},
         ],
     }]
-    raw, usage = _call_commandcode(QWEN_MODEL, messages, max_tokens=4096, temperature=0.2)
-    parsed = _extract_json(raw)
+    parsed, usage = _call_json_with_retry(QWEN_MODEL, messages, max_tokens=4096, temperature=0.2)
     parsed["_usage"] = usage
     return parsed
 
@@ -148,44 +193,89 @@ def qwen_critique_blind_ab(png_path, metrics_a, metrics_b):
             {"type": "image_url", "image_url": {"url": _encode_png_data_uri(png_path)}},
         ],
     }]
-    raw, usage = _call_commandcode(QWEN_MODEL, messages, max_tokens=4096, temperature=0.2)
-    parsed = _extract_json(raw)
+    parsed, usage = _call_json_with_retry(QWEN_MODEL, messages, max_tokens=4096, temperature=0.2)
     parsed["_usage"] = usage
     return parsed
 
 
-def deepseek_plan_next(current_cfg, metrics, qwen_critique):
+def deepseek_plan_next(current_cfg, metrics, qwen_critique, history=None, allow_seed_switch=True):
     """DeepSeek-V4.1-Flash proposes the next bounded VoiceConfig JSON."""
     eng = current_cfg.get("engine", "anchor_sfz")
     seed = current_cfg.get("seed_instrument", "none")
+    valid_seeds = sorted(vcs.ALLOWED_SEEDS - {"none"})
+
+    if allow_seed_switch and eng == "seed_sfz":
+        seed_rule = (
+            f"1. Keep 'engine' as '{eng}' and keep 'cleaning' parameters unchanged. "
+            f"You MAY switch 'seed_instrument' to any of {valid_seeds} whenever Qwen sets seed_ok=false, "
+            "recommends a different seed, or match_score < 6.5; otherwise keep it or refine SFZ params.\n"
+        )
+    else:
+        seed_rule = f"1. Keep 'engine' as '{eng}', 'seed_instrument' as '{seed}', and keep 'cleaning' parameters unchanged.\n"
+
+    hist_block = ""
+    if history:
+        compact_hist = [
+            {
+                "iter": h["iter"],
+                "seed": h["seed_instrument"],
+                "cutoff_hz": h["sfz"]["cutoff_hz"],
+                "eq": [h["sfz"]["eq1_db"], h["sfz"]["eq2_db"], h["sfz"]["eq3_db"]],
+                "atk": h["sfz"]["ampeg_attack"],
+                "rel": h["sfz"]["ampeg_release"],
+                "local_score": h["local_score"],
+                "match": h["qwen_match_score"],
+                "defects": (h.get("defects") or [])[:2],
+            }
+            for h in history[-3:]
+        ]
+        hist_block = f"Prior Iteration History (last 3; do not repeat failed settings):\n{json.dumps(compact_hist, indent=2)}\n\n"
+
     prompt = (
         "You are an expert SFZ & DSP voice-config planner.\n"
-        "Given the current VoiceConfig, local spectral/envelope metrics, and Qwen's visual critique, "
+        "Given the current VoiceConfig, local spectral/envelope metrics, Qwen's visual critique, and prior iteration history, "
         "propose an improved VoiceConfig JSON to bring the rendered SFZ closer to the reference stem.\n\n"
         f"Current VoiceConfig:\n{json.dumps(current_cfg, indent=2)}\n\n"
+        f"{hist_block}"
         f"Allowed Parameter Bounds:\n{json.dumps(vcs.PARAM_BOUNDS, indent=2)}\n\n"
         f"Local DSP Metrics (cand vs ref):\n{json.dumps(metrics, indent=2)}\n\n"
         f"Qwen Critique:\n{json.dumps(qwen_critique, indent=2)}\n\n"
         "Rules:\n"
-        f"1. Keep 'engine' as '{eng}', 'seed_instrument' as '{seed}', and keep 'cleaning' parameters unchanged.\n"
-        "2. Optimize 'sfz' (cutoff_hz, fil_veltrack, amp_veltrack, ampeg_attack, ampeg_release, "
+        + seed_rule
+        + "2. Optimize 'sfz' (cutoff_hz, fil_veltrack, amp_veltrack, ampeg_attack, ampeg_release, "
         "resonance, eq1_db, eq2_db, eq3_db, lfo_vibrato_cents, lfo_vibrato_hz) "
         + ("and 'sampling' (comb_cents, comb_attenuate_db, attack_keep_ms, sustain_len_s) " if eng == "anchor_sfz" else "")
-        + "based on band_delta_db and Qwen's critique. Keep lfo_vibrato_cents=0 (seeds already have natural recorded vibrato).\n"
-        "3. Output ONLY the complete VoiceConfig JSON object, no markdown or extra text."
+        + "based on band_delta_db and Qwen's advice. Keep lfo_vibrato_cents=0 (seeds already have natural recorded vibrato).\n"
+        "3. Keep your internal reasoning brief and output ONLY the complete VoiceConfig JSON object, no markdown or extra text."
     )
     messages = [{"role": "user", "content": prompt}]
-    raw, usage = _call_commandcode(DEEPSEEK_MODEL, messages, max_tokens=8192, temperature=0.2)
-    parsed = _extract_json(raw)
+    parsed, usage = _call_json_with_retry(DEEPSEEK_MODEL, messages, max_tokens=12288, temperature=0.2)
     parsed["engine"] = eng
-    parsed["seed_instrument"] = seed
+    if allow_seed_switch and eng == "seed_sfz":
+        cand_seed = parsed.get("seed_instrument", seed)
+        if cand_seed not in valid_seeds:
+            cand_seed = seed
+        parsed["seed_instrument"] = cand_seed
+        if isinstance(parsed.get("sfz"), dict):
+            parsed["sfz"]["lfo_vibrato_cents"] = 0.0
+    else:
+        parsed["seed_instrument"] = seed
     clean_cfg, clamped = vcs.validate_and_clamp(parsed)
     return clean_cfg, clamped, usage
 
 
+def _add_usage(acc, usage):
+    if not isinstance(usage, dict):
+        return
+    acc["prompt_tokens"] += int(usage.get("prompt_tokens", 0) or 0)
+    acc["completion_tokens"] += int(usage.get("completion_tokens", 0) or 0)
+    acc["total_tokens"] += int(usage.get("total_tokens", 0) or 0)
+
+
 def run_teacher_loop(song, keyboard, stem, max_iters=3, apply=False,
                      initial_engine="anchor_sfz", initial_seed="none",
-                     initial_cfg=None):
+                     initial_cfg=None, until_accepted=True, accept_score=7.0,
+                     allow_seed_switch=True, traj_root=None):
     """Execute the closed-loop teacher optimization for one (song, keyboard, stem)."""
     import copy
     slug = tone_paths.song_slug(song)
@@ -194,8 +284,20 @@ def run_teacher_loop(song, keyboard, stem, max_iters=3, apply=False,
     os.makedirs(run_root, exist_ok=True)
 
     trajectory = []
+    history_summary = []
     best_idx = 0
     best_entry = None
+    best_accepted = False
+    best_combined_score = -1e9
+    converged = False
+    api_usage = {
+        "qwen_calls": 0,
+        "deepseek_calls": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+    }
+
     if initial_cfg is not None:
         current_cfg, _ = vcs.validate_and_clamp(copy.deepcopy(initial_cfg))
     else:
@@ -210,12 +312,13 @@ def run_teacher_loop(song, keyboard, stem, max_iters=3, apply=False,
                 current_cfg["sfz"]["ampeg_attack"] = info["default_attack"]
                 current_cfg["sfz"]["ampeg_release"] = info["default_release"]
                 current_cfg["sfz"]["lfo_vibrato_cents"] = 0.0
+    start_seed = current_cfg.get("seed_instrument", "none")
     locked_clean_wav = None
     locked_anchors = None
 
     for it in range(max_iters):
         iter_dir = os.path.join(run_root, f"iter_{it}")
-        print(f"[iter {it}/{max_iters-1}] compiling & rendering {song} | {keyboard} | {stem} ...")
+        print(f"[iter {it}/{max_iters-1}] compiling & rendering {song} | {keyboard} | {stem} (seed={current_cfg.get('seed_instrument')}) ...")
         build = vcs.compile_and_render(
             song, keyboard, stem, current_cfg, iter_dir,
             cached_clean_wav=locked_clean_wav,
@@ -226,42 +329,63 @@ def run_teacher_loop(song, keyboard, stem, max_iters=3, apply=False,
             locked_anchors = build["anchors_raw"]
         metrics = pe.evaluate_pair(build["cleaned_wav"], build["audition_wav"])
 
+        png_abs_path = os.path.join(iter_dir, "diag_abs.png")
+        png_abs_info = pe.render_diagnostic_png(build["cleaned_wav"], build["audition_wav"], png_abs_path)
+        print(f"[iter {it}] calling Qwen3.8-Omni-Flash (absolute) ...")
+        qwen_abs = qwen_critique_absolute(png_abs_path, metrics, build["config"])
+        api_usage["qwen_calls"] += 1
+        _add_usage(api_usage, qwen_abs.get("_usage"))
+
+        match_score = float(qwen_abs.get("match_score", 0.0) or 0.0)
+        is_accepted = bool(qwen_abs.get("accepted", False)) and (match_score >= accept_score) and (not metrics["clipping"])
+
         if it == 0:
-            png_path = os.path.join(iter_dir, "diag_abs.png")
-            png_info = pe.render_diagnostic_png(build["cleaned_wav"], build["audition_wav"], png_path)
-            print(f"[iter {it}] calling Qwen3.8-Omni-Flash (absolute) ...")
-            critique = qwen_critique_absolute(png_path, metrics)
             ab_verdict = None
-            is_new_best = True
+            qwen_ab = None
+            ab_winner = "baseline"
+            diag_png_path = png_abs_info["png_path"]
         else:
-            png_path = os.path.join(iter_dir, "diag_ab.png")
-            png_info = pe.render_diagnostic_png(
+            png_ab_path = os.path.join(iter_dir, "diag_ab.png")
+            png_ab_info = pe.render_diagnostic_png(
                 build["cleaned_wav"],
                 best_entry["audition_wav"],
-                png_path,
+                png_ab_path,
                 blind_b_wav=build["audition_wav"],
                 randomize_order=True,
             )
-            mapping = png_info["mapping"]  # {"A": "cand_1"|"cand_2", "B": ...}
-            # cand_1 = best_so_far, cand_2 = new_cand
+            mapping = png_ab_info["mapping"]  # {"A": "cand_1"|"cand_2", "B": ...}
             if mapping["A"] == "cand_1":
                 m_a, m_b = best_entry["local_metrics"], metrics
             else:
                 m_a, m_b = metrics, best_entry["local_metrics"]
 
             print(f"[iter {it}] calling Qwen3.8-Omni-Flash (blind A/B) ...")
-            critique = qwen_critique_blind_ab(png_path, m_a, m_b)
-            pref = str(critique.get("prefer", "tie")).upper()
+            qwen_ab = qwen_critique_blind_ab(png_ab_path, m_a, m_b)
+            api_usage["qwen_calls"] += 1
+            _add_usage(api_usage, qwen_ab.get("_usage"))
+
+            pref = str(qwen_ab.get("prefer", "tie")).upper()
             winner_tag = mapping.get(pref, "tie") if pref in ("A", "B") else "tie"
+            ab_winner = "best_so_far" if winner_tag == "cand_1" else ("new" if winner_tag == "cand_2" else "tie")
             ab_verdict = {
                 "raw_prefer": pref,
                 "mapping": mapping,
-                "winner": "best_so_far" if winner_tag == "cand_1" else ("new" if winner_tag == "cand_2" else "tie"),
+                "winner": ab_winner,
             }
-            # Update best if new candidate has no clipping, improves local_score, and Qwen prefers new or tie
-            dsp_improved = metrics["local_score"] >= best_entry["local_metrics"]["local_score"]
-            qwen_ok = ab_verdict["winner"] in ("new", "tie")
-            is_new_best = (not metrics["clipping"]) and dsp_improved and qwen_ok
+            diag_png_path = png_ab_info["png_path"]
+
+        combined_score = (
+            0.55 * (match_score * 10.0)
+            + 0.45 * float(metrics["local_score"])
+            + (2.0 if ab_winner == "new" else (-2.0 if ab_winner == "best_so_far" else 0.0))
+        )
+        if it == 0:
+            is_new_best = True
+        else:
+            is_new_best = (not metrics["clipping"]) and (
+                (is_accepted and not best_accepted)
+                or ((is_accepted == best_accepted) and (combined_score > best_combined_score))
+            )
 
         entry = {
             "iter": it,
@@ -275,27 +399,57 @@ def run_teacher_loop(song, keyboard, stem, max_iters=3, apply=False,
             "n_anchors_dropped": build["n_anchors_dropped"],
             "anchor_midis": build["anchor_midis"],
             "local_metrics": metrics,
-            "diagnostic_png": png_info["png_path"],
-            "qwen_critique": critique,
+            "diagnostic_png": diag_png_path,
+            "diagnostic_abs_png": png_abs_info["png_path"],
+            "qwen_critique": qwen_abs,
+            "qwen_ab_critique": qwen_ab,
             "ab_verdict": ab_verdict,
+            "match_score": round(match_score, 2),
+            "accepted": bool(is_accepted),
+            "combined_score": round(combined_score, 3),
         }
         trajectory.append(entry)
+        history_summary.append({
+            "iter": it,
+            "seed_instrument": build["config"].get("seed_instrument"),
+            "sfz": build["config"].get("sfz"),
+            "local_score": metrics["local_score"],
+            "band_delta_db": metrics.get("band_delta_db"),
+            "qwen_match_score": round(match_score, 2),
+            "accepted": bool(is_accepted),
+            "defects": qwen_abs.get("defects", []),
+            "advice": qwen_abs.get("advice", ""),
+        })
+
         if is_new_best:
             best_idx = it
             best_entry = entry
+            best_accepted = is_accepted
+            best_combined_score = combined_score
 
         print(
-            f"[iter {it}] local_score={metrics['local_score']} ltas_mae={metrics['ltas_mae_db']}dB "
-            f"centroid={metrics['centroid_cand_hz']}/{metrics['centroid_ref_hz']}Hz "
-            f"ab={ab_verdict['winner'] if ab_verdict else 'baseline'}"
+            f"[iter {it}] match={match_score:.1f}/10 accepted={is_accepted} "
+            f"local_score={metrics['local_score']} ltas_mae={metrics['ltas_mae_db']}dB "
+            f"ab={ab_winner}"
         )
+
+        if until_accepted and is_accepted:
+            converged = True
+            print(f"[CONVERGED at iter {it}] match_score={match_score:.1f} local_score={metrics['local_score']}")
+            break
 
         if it + 1 < max_iters:
             print(f"[iter {it}] calling DeepSeek-V4.1-Flash to plan iter {it+1} ...")
             next_cfg, _next_clamped, ds_usage = deepseek_plan_next(
-                best_entry["config"], best_entry["local_metrics"], critique
+                best_entry["config"],
+                best_entry["local_metrics"],
+                qwen_abs,
+                history=history_summary,
+                allow_seed_switch=allow_seed_switch,
             )
             entry["deepseek_usage"] = ds_usage
+            api_usage["deepseek_calls"] += 1
+            _add_usage(api_usage, ds_usage)
             current_cfg = next_cfg
 
     # Export winning SFZ (+ samples if anchor_sfz) to pilot directory
@@ -312,16 +466,28 @@ def run_teacher_loop(song, keyboard, stem, max_iters=3, apply=False,
     pilot_wav = os.path.join(pilot_dir, "audition.wav")
     shutil.copy2(best_entry["audition_wav"], pilot_wav)
 
-    traj_dir = os.path.join(_cache_env.WORKSPACE, "ai_trainer", "trajectories", slug)
+    base_traj_root = traj_root or os.path.join(_cache_env.WORKSPACE, "ai_trainer", "trajectories")
+    traj_dir = os.path.join(base_traj_root, slug)
     os.makedirs(traj_dir, exist_ok=True)
     traj_path = os.path.join(traj_dir, f"{kb_ascii}_{stem}_trajectory.json")
 
+    end_seed = best_entry["config"].get("seed_instrument", "none")
     summary = {
+        "protocol": "deep_until_accepted_v2",
         "song": song,
         "keyboard": keyboard,
         "stem": stem,
+        "converged": converged,
+        "n_iters_run": len(trajectory),
         "winner_idx": best_idx,
+        "iter0_match_score": trajectory[0]["match_score"],
+        "best_match_score": best_entry["match_score"],
+        "iter0_local_score": trajectory[0]["local_metrics"]["local_score"],
         "best_local_score": best_entry["local_metrics"]["local_score"],
+        "seed_switched": bool(start_seed != end_seed),
+        "start_seed": start_seed,
+        "best_seed": end_seed,
+        "api_usage": api_usage,
         "best_sfz_path": os.path.abspath(pilot_sfz),
         "best_wav_path": os.path.abspath(pilot_wav),
         "trajectory": trajectory,
