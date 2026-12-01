@@ -184,7 +184,8 @@ def deepseek_plan_next(current_cfg, metrics, qwen_critique):
 
 
 def run_teacher_loop(song, keyboard, stem, max_iters=3, apply=False,
-                     initial_engine="anchor_sfz", initial_seed="none"):
+                     initial_engine="anchor_sfz", initial_seed="none",
+                     initial_cfg=None):
     """Execute the closed-loop teacher optimization for one (song, keyboard, stem)."""
     import copy
     slug = tone_paths.song_slug(song)
@@ -195,17 +196,20 @@ def run_teacher_loop(song, keyboard, stem, max_iters=3, apply=False,
     trajectory = []
     best_idx = 0
     best_entry = None
-    current_cfg = copy.deepcopy(vcs.DEFAULT_CONFIG)
-    current_cfg["engine"] = initial_engine
-    current_cfg["seed_instrument"] = initial_seed
-    if initial_engine == "seed_sfz" and os.path.isfile(vcs.SEED_REGISTRY_PATH):
-        reg = json.load(open(vcs.SEED_REGISTRY_PATH, encoding="utf-8"))
-        if initial_seed in reg:
-            info = reg[initial_seed]
-            current_cfg["sfz"]["cutoff_hz"] = info["default_cutoff_hz"]
-            current_cfg["sfz"]["ampeg_attack"] = info["default_attack"]
-            current_cfg["sfz"]["ampeg_release"] = info["default_release"]
-            current_cfg["sfz"]["lfo_vibrato_cents"] = 0.0
+    if initial_cfg is not None:
+        current_cfg, _ = vcs.validate_and_clamp(copy.deepcopy(initial_cfg))
+    else:
+        current_cfg = copy.deepcopy(vcs.DEFAULT_CONFIG)
+        current_cfg["engine"] = initial_engine
+        current_cfg["seed_instrument"] = initial_seed
+        if initial_engine == "seed_sfz" and os.path.isfile(vcs.SEED_REGISTRY_PATH):
+            reg = json.load(open(vcs.SEED_REGISTRY_PATH, encoding="utf-8"))
+            if initial_seed in reg:
+                info = reg[initial_seed]
+                current_cfg["sfz"]["cutoff_hz"] = info["default_cutoff_hz"]
+                current_cfg["sfz"]["ampeg_attack"] = info["default_attack"]
+                current_cfg["sfz"]["ampeg_release"] = info["default_release"]
+                current_cfg["sfz"]["lfo_vibrato_cents"] = 0.0
     locked_clean_wav = None
     locked_anchors = None
 
