@@ -1,0 +1,170 @@
+"""Audio-native CLAP perceptual similarity and zero-shot seed scorer (Phase 1.3 deep_v5).
+
+Uses `laion/clap-htsat-unfused` cached under `workspace/cache/huggingface/` via `_cache_env`.
+"""
+import os
+import sys
+import threading
+import numpy as np
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _cache_env  # noqa: E402
+
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+
+CLAP_MODEL_ID = "laion/clap-htsat-unfused"
+
+
+def _resolve_local_clap_dir():
+    snaps = os.path.join(_cache_env.CACHE_ROOT, "huggingface", "hub", "models--laion--clap-htsat-unfused", "snapshots")
+    if os.path.isdir(snaps):
+        for name in sorted(os.listdir(snaps)):
+            cand = os.path.join(snaps, name)
+            if os.path.isfile(os.path.join(cand, "pytorch_model.bin")):
+                return cand
+    return CLAP_MODEL_ID
+
+_SEED_PROMPTS = {
+    "piano": "solo acoustic grand piano playing chords and melody",
+    "electric_piano": "vintage rhodes electric piano playing warm chords",
+    "acoustic_guitar": "solo acoustic steel-string or nylon guitar plucked strings",
+    "bass": "solo electric bass guitar low-end groove",
+    "violin": "solo violin bowed string instrument playing melody",
+    "strings_ensemble": "orchestral string ensemble violins and cellos playing sustained harmonies",
+    "flute": "solo concert flute woodwind instrument playing melody",
+    "saxophone": "solo tenor saxophone jazz woodwind instrument",
+}
+
+_CACHE = {"model": None, "processor": None, "device": None, "failed": False, "text_embeds": {}}
+_LOCK = threading.Lock()
+
+
+def _get_clap():
+    with _LOCK:
+        if _CACHE["failed"]:
+            return None, None, None
+        if _CACHE["model"] is not None:
+            return _CACHE["model"], _CACHE["processor"], _CACHE["device"]
+        try:
+            from transformers import ClapModel, ClapProcessor
+            device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+            model_src = _resolve_local_clap_dir()
+            processor = ClapProcessor.from_pretrained(model_src, local_files_only=True)
+            model = ClapModel.from_pretrained(model_src, local_files_only=True).to(device)
+            model.eval()
+            _CACHE["model"] = model
+            _CACHE["processor"] = processor
+            _CACHE["device"] = device
+            return model, processor, device
+        except Exception as e:
+            print(f"[clap_scorer] Warning: could not load {CLAP_MODEL_ID}: {e}", flush=True)
+            _CACHE["failed"] = True
+            return None, None, None
+
+
+def _to_tensor(out):
+    if isinstance(out, torch.Tensor):
+        return out
+    if hasattr(out, "pooler_output") and out.pooler_output is not None:
+        return out.pooler_output
+    if hasattr(out, "last_hidden_state"):
+        return out.last_hidden_state.mean(dim=1)
+    if isinstance(out, (tuple, list)):
+        return out[0]
+    raise TypeError(f"Unexpected CLAP output type: {type(out)}")
+
+
+def _load_active_48k(wav_or_array, sr=48000, max_sec=5.0):
+    import librosa
+    if isinstance(wav_or_array, str):
+        y, _ = librosa.load(wav_or_array, sr=sr, mono=True)
+    else:
+        y = np.asarray(wav_or_array, dtype=np.float32)
+        if y.ndim > 1:
+            y = y.mean(axis=1)
+        if sr != 48000:
+            y = librosa.resample(y, orig_sr=sr, target_sr=48000)
+    if len(y) == 0:
+        return np.zeros(48000, dtype=np.float32)
+    win = int(round(max_sec * 48000))
+    if len(y) > win:
+        hop = max(1, int(0.5 * 48000))
+        best_i, best_e = 0, -1.0
+        for i in range(0, len(y) - win + 1, hop):
+            seg = y[i:i + win]
+            e = float(np.mean(seg ** 2))
+            if e > best_e:
+                best_e = e
+                best_i = i
+        y = y[best_i:best_i + win]
+    rms = float(np.sqrt(np.mean(y ** 2))) + 1e-12
+    return (y * (0.1 / rms)).astype(np.float32)
+
+
+def audio_embedding(wav_or_array, sr=48000):
+    """Return L2-normalized 512-d float32 CLAP audio embedding, or None if unavailable."""
+    model, processor, device = _get_clap()
+    if model is None:
+        return None
+    y = _load_active_48k(wav_or_array, sr=sr, max_sec=5.0)
+    with _LOCK:
+        inputs = processor(audio=y, sampling_rate=48000, return_tensors="pt")
+        inputs = {k: v.to(device) for k, v in inputs.items() if isinstance(v, torch.Tensor)}
+        with torch.no_grad():
+            emb = _to_tensor(model.get_audio_features(**inputs))
+            emb = torch.nn.functional.normalize(emb, dim=-1)
+    return emb.squeeze(0).detach().cpu().numpy().astype(np.float32)
+
+
+def clap_audio_similarity(ref_wav, cand_wav, sr=22050):
+    """Return cosine similarity in [-1.0, 1.0] between ref and candidate audio, or None."""
+    e_ref = audio_embedding(ref_wav, sr=sr if not isinstance(ref_wav, str) else 48000)
+    e_cand = audio_embedding(cand_wav, sr=sr if not isinstance(cand_wav, str) else 48000)
+    if e_ref is None or e_cand is None:
+        return None
+    return round(float(np.dot(e_ref, e_cand)), 4)
+
+
+def clap_classify_seed(wav_path, allowed_seeds):
+    """Zero-shot CLAP audio-text probability distribution over `allowed_seeds`."""
+    model, processor, device = _get_clap()
+    if model is None or not allowed_seeds:
+        return {s: 1.0 / max(1, len(allowed_seeds)) for s in allowed_seeds}
+    e_aud = audio_embedding(wav_path)
+    if e_aud is None:
+        return {s: 1.0 / max(1, len(allowed_seeds)) for s in allowed_seeds}
+
+    missing = [s for s in allowed_seeds if s not in _CACHE["text_embeds"]]
+    if missing:
+        prompts = [_SEED_PROMPTS.get(s, s.replace("_", " ")) for s in missing]
+        t_in = processor(text=prompts, return_tensors="pt", padding=True)
+        t_in = {k: v.to(device) for k, v in t_in.items() if isinstance(v, torch.Tensor)}
+        with torch.no_grad():
+            t_emb = _to_tensor(model.get_text_features(**t_in))
+            t_emb = torch.nn.functional.normalize(t_emb, dim=-1).detach().cpu().numpy()
+        for s, vec in zip(missing, t_emb):
+            _CACHE["text_embeds"][s] = vec.astype(np.float32)
+
+    sims = np.array([float(np.dot(e_aud, _CACHE["text_embeds"][s])) for s in allowed_seeds], dtype=np.float64)
+    logits = (sims - sims.max()) * 18.0
+    probs = np.exp(logits)
+    probs /= probs.sum() + 1e-12
+    return {s: round(float(p), 4) for s, p in zip(allowed_seeds, probs)}
+
+
+if __name__ == "__main__":
+    import json
+    test_wav = os.path.join(_cache_env.WORKSPACE, "stems", "pilot_01_acoustic_guitar", "guitar.flac")
+    if not os.path.isfile(test_wav):
+        test_wav = os.path.join(_cache_env.WORKSPACE, "stems", "韦礼安 - 女孩", "guitar.flac")
+    emb = audio_embedding(test_wav)
+    probs = clap_classify_seed(test_wav, list(_SEED_PROMPTS.keys()))
+    print(json.dumps({
+        "model": CLAP_MODEL_ID,
+        "device": str(_CACHE["device"]),
+        "emb_shape": list(emb.shape) if emb is not None else None,
+        "test_wav": test_wav,
+        "zero_shot_probs": probs,
+    }, ensure_ascii=False, indent=2))
