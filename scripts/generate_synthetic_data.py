@@ -47,6 +47,8 @@ def _random_sfz_cfg(rng, seed_name, seed_info):
     sfz_cfg = dict(vcs.DEFAULT_CONFIG["sfz"])
     lo_cut, hi_cut = sm._effective_bounds("cutoff_hz", seed_name)
     sfz_cfg["cutoff_hz"] = float(2.0 ** rng.uniform(np.log2(lo_cut), np.log2(hi_cut)))
+    hpf_hi = 100.0 if seed_name == "bass" else 320.0
+    sfz_cfg["hpf_hz"] = float(2.0 ** rng.uniform(np.log2(20.0), np.log2(hpf_hi)))
     sfz_cfg["fil_veltrack"] = float(rng.uniform(0.0, 3200.0))
     sfz_cfg["amp_veltrack"] = float(rng.uniform(20.0, 90.0))
     sfz_cfg["ampeg_attack"] = float(rng.uniform(0.002, 0.055))
@@ -54,6 +56,9 @@ def _random_sfz_cfg(rng, seed_name, seed_info):
     for eq_k in ("eq1_db", "eq2_db", "eq3_db"):
         elo, ehi = sm._effective_bounds(eq_k, seed_name)
         sfz_cfg[eq_k] = float(rng.uniform(elo, ehi))
+    for eqf_k in ("eq1_freq", "eq2_freq", "eq3_freq"):
+        flo, fhi = sm._effective_bounds(eqf_k, seed_name)
+        sfz_cfg[eqf_k] = float(2.0 ** rng.uniform(np.log2(flo), np.log2(fhi)))
     sfz_cfg["lfo_vibrato_cents"] = 0.0
     sfz_cfg["resonance"] = float(rng.uniform(0.0, 2.5))
     return sfz_cfg

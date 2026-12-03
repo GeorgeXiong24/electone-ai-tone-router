@@ -143,8 +143,20 @@ def run_inference(song, ckpt_path=DEFAULT_CKPT, report_prefix="phase12"):
             p_vec = p_pred.squeeze(0).cpu().numpy()
         infer_ms = round((time.perf_counter() - t_inf0) * 1000.0, 1)
 
-        top3_idx = np.argsort(probs)[::-1][:3]
-        top3 = [{"seed": seed_vocab[int(i)], "prob": round(float(probs[int(i)]), 4)} for i in top3_idx]
+        allowed = set(sm.allowed_seeds_for_stem(stem))
+        masked_probs = np.array([
+            float(probs[i]) if seed_vocab[i] in allowed else 0.0
+            for i in range(len(seed_vocab))
+        ], dtype=np.float64)
+        if masked_probs.sum() > 0:
+            masked_probs /= masked_probs.sum()
+        else:
+            for i in range(len(seed_vocab)):
+                if seed_vocab[i] in allowed:
+                    masked_probs[i] = 1.0 / max(1, len(allowed))
+
+        top3_idx = np.argsort(masked_probs)[::-1][:3]
+        top3 = [{"seed": seed_vocab[int(i)], "prob": round(float(masked_probs[int(i)]), 4)} for i in top3_idx]
         pred_seed = top3[0]["seed"]
         voice_cfg = sm.decode_params(p_vec, pred_seed)
 

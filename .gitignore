@@ -1,6 +1,6 @@
 .commandcode/
 .acl-recovery/
-tools/*.exe
+tools/
 workspace/
 config.json
 .venv/
@@ -40,3 +40,12 @@ id_ed25519
 .DS_Store
 Thumbs.db
 Desktop.ini
+
+# Large model weights, datasets, and audio artifacts
+*.pt
+*.npz
+*.wav
+*.flac
+*.mp3
+
+training-improvement.md

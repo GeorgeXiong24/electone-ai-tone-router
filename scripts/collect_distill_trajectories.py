@@ -33,20 +33,22 @@ def _has_deep_trajectory(song, kb, stem, traj_root):
         return False
     try:
         d = json.load(open(p, encoding="utf-8"))
-        return d.get("protocol") == "deep_until_accepted_v2"
+        return d.get("protocol") == "deep_v4"
     except Exception:
         return False
 
 
-def _predict_student_cfg(model, feat_mean, feat_std, seed_vocab, device, wav_path, kb, force_seed=None):
+def _predict_student_cfg(model, feat_mean, feat_std, seed_vocab, device, wav_path, kb, stem, force_seed=None):
     feat = af.extract_features(wav_path, sr=22050)
     x_norm = (feat - feat_mean) / feat_std
     x_in = np.concatenate([x_norm, sm.KB_TO_OH[kb]]).astype(np.float32)
     with torch.no_grad():
         s_log, p_pred = model(torch.from_numpy(x_in).unsqueeze(0).to(device))
-        idx = int(s_log.argmax(dim=1).item())
+        probs = torch.softmax(s_log, dim=1).squeeze(0).cpu().numpy()
         p_vec = p_pred.squeeze(0).cpu().numpy()
-    pred_seed = force_seed or seed_vocab[idx]
+    allowed = set(sm.allowed_seeds_for_stem(stem))
+    best_idx = max(range(len(seed_vocab)), key=lambda i: float(probs[i]) if seed_vocab[i] in allowed else -1.0)
+    pred_seed = force_seed or seed_vocab[best_idx]
     cfg = sm.decode_params(p_vec, pred_seed)
     return pred_seed, cfg
 
@@ -57,7 +59,7 @@ def _summarize_collection(traj_root):
     for fp in files:
         try:
             d = json.load(open(fp, encoding="utf-8"))
-            if d.get("protocol") == "deep_until_accepted_v2":
+            if d.get("protocol") == "deep_v4":
                 docs.append(d)
         except Exception:
             continue
@@ -92,8 +94,10 @@ def _summarize_collection(traj_root):
 
 
 def main(max_new=100, max_per_song=4, max_iters=6, accept_score=7.0,
-         workers=4, ckpt_path=None, traj_root=None, only_hardest=0):
+         workers=4, ckpt_path=None, traj_root=None, only_hardest=0,
+         use_tournament=False, songs_filter=None, source_traj_root=None):
     traj_root = traj_root or TRAJ_ROOT
+    src_traj_root = source_traj_root or TRAJ_ROOT
     ckpt_path = ckpt_path or _default_ckpt()
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     feat_mean, feat_std = ckpt["feat_mean"], ckpt["feat_std"]
@@ -105,7 +109,7 @@ def main(max_new=100, max_per_song=4, max_iters=6, accept_score=7.0,
     ).to(device)
     model.load_state_dict(ckpt["model_state"])
     model.eval()
-    print(f"Using student checkpoint: {os.path.basename(ckpt_path)} (hidden={hidden})", flush=True)
+    print(f"Using student checkpoint: {os.path.basename(ckpt_path)} (hidden={hidden}, tournament={use_tournament})", flush=True)
 
     stems_root = os.path.join(_cache_env.WORKSPACE, "stems")
     kb_map = {"bass": "pedal", "guitar": "left", "piano": "right", "other": "right"}
@@ -113,10 +117,10 @@ def main(max_new=100, max_per_song=4, max_iters=6, accept_score=7.0,
 
     if only_hardest and only_hardest > 0:
         existing = []
-        for fp in sorted(glob.glob(os.path.join(TRAJ_ROOT, "*", "*_trajectory.json"))):
+        for fp in sorted(glob.glob(os.path.join(src_traj_root, "*", "*_trajectory.json"))):
             try:
                 d = json.load(open(fp, encoding="utf-8"))
-                if d.get("protocol") != "deep_until_accepted_v2":
+                if d.get("protocol") != "deep_v4":
                     continue
                 existing.append((
                     1 if d.get("converged") else 0,
@@ -129,7 +133,20 @@ def main(max_new=100, max_per_song=4, max_iters=6, accept_score=7.0,
             except Exception:
                 continue
         existing.sort()
-        for _conv, _ms, _ls, song, kb, stem in existing[:only_hardest]:
+        seen = set()
+        # If songs_filter is provided alongside only_hardest, include those songs first
+        forced_items = []
+        if songs_filter:
+            for item in existing:
+                if item[3] in songs_filter:
+                    forced_items.append(item)
+        ordered = forced_items + [it for it in existing if it not in forced_items]
+        for _conv, _ms, _ls, song, kb, stem in ordered:
+            if len(candidates) >= only_hardest:
+                break
+            if (song, kb, stem) in seen:
+                continue
+            seen.add((song, kb, stem))
             if _has_deep_trajectory(song, kb, stem, traj_root):
                 continue
             sdir = os.path.join(stems_root, song)
@@ -139,7 +156,7 @@ def main(max_new=100, max_per_song=4, max_iters=6, accept_score=7.0,
             rms_db, _ = infs._stem_activity(p)
             force = "bass" if stem == "bass" else None
             pred_seed, stu_cfg = _predict_student_cfg(
-                model, feat_mean, feat_std, seed_vocab, device, p, kb, force_seed=force
+                model, feat_mean, feat_std, seed_vocab, device, p, kb, stem, force_seed=force
             )
             candidates.append((song, kb, stem, rms_db, pred_seed, stu_cfg))
     else:
@@ -147,6 +164,8 @@ def main(max_new=100, max_per_song=4, max_iters=6, accept_score=7.0,
             [s for s in os.listdir(stems_root) if os.path.isdir(os.path.join(stems_root, s)) and not s.startswith(".")],
             key=lambda s: (0 if s.startswith("p13b_") else 1, s),
         )
+        if songs_filter:
+            songs = [s for s in songs if s in songs_filter]
         for song in songs:
             sdir = os.path.join(stems_root, song)
             per_song = []
@@ -166,7 +185,7 @@ def main(max_new=100, max_per_song=4, max_iters=6, accept_score=7.0,
                 rms_db, song, kb, stem, p = item
                 force = "bass" if stem == "bass" else None
                 pred_seed, stu_cfg = _predict_student_cfg(
-                    model, feat_mean, feat_std, seed_vocab, device, p, kb, force_seed=force
+                    model, feat_mean, feat_std, seed_vocab, device, p, kb, stem, force_seed=force
                 )
                 candidates.append((song, kb, stem, rms_db, pred_seed, stu_cfg))
 
@@ -188,6 +207,8 @@ def main(max_new=100, max_per_song=4, max_iters=6, accept_score=7.0,
                 accept_score=accept_score,
                 allow_seed_switch=True,
                 traj_root=traj_root,
+                use_tournament=use_tournament,
+                protocol_tag="deep_v4",
             )
             return True
         except Exception as e:
@@ -220,8 +241,12 @@ if __name__ == "__main__":
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--checkpoint", default=None)
     ap.add_argument("--traj-root", default=None)
+    ap.add_argument("--source-traj-root", default=None)
     ap.add_argument("--only-hardest", type=int, default=0)
+    ap.add_argument("--use-tournament", action="store_true")
+    ap.add_argument("--songs", default=None, help="Comma-separated song names filter")
     args = ap.parse_args()
+    songs_filter = [s.strip() for s in args.songs.split(",") if s.strip()] if args.songs else None
     main(
         max_new=args.max_new,
         max_per_song=args.max_per_song,
@@ -231,4 +256,7 @@ if __name__ == "__main__":
         ckpt_path=args.checkpoint,
         traj_root=args.traj_root,
         only_hardest=args.only_hardest,
+        use_tournament=args.use_tournament,
+        songs_filter=songs_filter,
+        source_traj_root=args.source_traj_root,
     )

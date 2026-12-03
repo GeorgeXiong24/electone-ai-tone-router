@@ -162,19 +162,20 @@ def load_real_trajectories(feat_mean, feat_std, traj_dirs):
                 spref_w.append(ys_win)
                 spref_l.append(sm.SEED_TO_IDX[l_seed])
 
+    n_p = len(sm.PARAM_NAMES)
     return {
         "n_traj": len(keys),
         "n_val_traj": len(val_keys),
         "tr_X": np.stack(tr_X).astype(np.float32) if tr_X else np.zeros((0, 87), dtype=np.float32),
         "tr_ys": np.array(tr_ys, dtype=np.int64),
-        "tr_yp": np.stack(tr_yp).astype(np.float32) if tr_yp else np.zeros((0, 8), dtype=np.float32),
+        "tr_yp": np.stack(tr_yp).astype(np.float32) if tr_yp else np.zeros((0, n_p), dtype=np.float32),
         "tr_w": np.array(tr_w, dtype=np.float32),
         "va_X": np.stack(va_X).astype(np.float32) if va_X else np.zeros((0, 87), dtype=np.float32),
         "va_ys": np.array(va_ys, dtype=np.int64),
-        "va_yp": np.stack(va_yp).astype(np.float32) if va_yp else np.zeros((0, 8), dtype=np.float32),
+        "va_yp": np.stack(va_yp).astype(np.float32) if va_yp else np.zeros((0, n_p), dtype=np.float32),
         "pref_X": np.stack(pref_X).astype(np.float32) if pref_X else np.zeros((0, 87), dtype=np.float32),
-        "pref_w": np.stack(pref_w).astype(np.float32) if pref_w else np.zeros((0, 8), dtype=np.float32),
-        "pref_l": np.stack(pref_l).astype(np.float32) if pref_l else np.zeros((0, 8), dtype=np.float32),
+        "pref_w": np.stack(pref_w).astype(np.float32) if pref_w else np.zeros((0, n_p), dtype=np.float32),
+        "pref_l": np.stack(pref_l).astype(np.float32) if pref_l else np.zeros((0, n_p), dtype=np.float32),
         "spref_X": np.stack(spref_X).astype(np.float32) if spref_X else np.zeros((0, 87), dtype=np.float32),
         "spref_w": np.array(spref_w, dtype=np.int64),
         "spref_l": np.array(spref_l, dtype=np.int64),

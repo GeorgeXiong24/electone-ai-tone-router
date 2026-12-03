@@ -30,14 +30,18 @@ PARAM_BOUNDS = {
     },
     "sfz": {
         "cutoff_hz": (400.0, 16000.0),
+        "hpf_hz": (20.0, 500.0),
         "fil_veltrack": (0.0, 3600.0),
         "amp_veltrack": (10.0, 100.0),
         "ampeg_attack": (0.001, 0.08),
         "ampeg_release": (0.08, 1.2),
         "resonance": (0.0, 6.0),
-        "eq1_db": (-6.0, 6.0),
-        "eq2_db": (-6.0, 6.0),
-        "eq3_db": (-6.0, 6.0),
+        "eq1_freq": (60.0, 350.0),
+        "eq1_db": (-10.0, 10.0),
+        "eq2_freq": (350.0, 2500.0),
+        "eq2_db": (-10.0, 10.0),
+        "eq3_freq": (2500.0, 9000.0),
+        "eq3_db": (-10.0, 10.0),
         "lfo_vibrato_cents": (0.0, 25.0),
         "lfo_vibrato_hz": (3.5, 6.5),
     },
@@ -59,13 +63,17 @@ DEFAULT_CONFIG = {
     },
     "sfz": {
         "cutoff_hz": 5500.0,
+        "hpf_hz": 35.0,
         "fil_veltrack": 1800.0,
         "amp_veltrack": 45.0,
         "ampeg_attack": 0.003,
         "ampeg_release": 0.30,
         "resonance": 0.5,
+        "eq1_freq": 110.0,
         "eq1_db": 0.0,
+        "eq2_freq": 750.0,
         "eq2_db": 0.0,
+        "eq3_freq": 4000.0,
         "eq3_db": 0.0,
         "lfo_vibrato_cents": 0.0,
         "lfo_vibrato_hz": 5.0,
@@ -137,15 +145,15 @@ def validate_and_clamp(cfg):
             clamped.append("sfz.cutoff_hz (anti-muffle)")
         for eq_k in ("eq1_db", "eq2_db", "eq3_db"):
             v = out["sfz"][eq_k]
-            if v < -4.5 or v > 4.5:
-                out["sfz"][eq_k] = float(np.clip(v, -4.5, 4.5))
+            if v < -9.0 or v > 9.0:
+                out["sfz"][eq_k] = float(np.clip(v, -9.0, 9.0))
                 clamped.append(f"sfz.{eq_k} (seed-bounds)")
         if out["seed_instrument"] in ("violin", "flute"):
-            if out["sfz"]["eq3_db"] < -1.5:
-                out["sfz"]["eq3_db"] = -1.5
+            if out["sfz"]["eq3_db"] < -3.0:
+                out["sfz"]["eq3_db"] = -3.0
                 clamped.append("sfz.eq3_db (preserve-air)")
-            if out["sfz"]["eq1_db"] > 1.5:
-                out["sfz"]["eq1_db"] = 1.5
+            if out["sfz"]["eq1_db"] > 3.0:
+                out["sfz"]["eq1_db"] = 3.0
                 clamped.append("sfz.eq1_db (no-rumble)")
     else:
         min_cut = 2200.0
@@ -169,11 +177,13 @@ def _write_sfz_from_cfg(sfz_path, samples, sfz_cfg, keyboard, volume_db=10.0):
         f"cutoff={sfz_cfg['cutoff_hz']:g}",
         f"fil_veltrack={sfz_cfg['fil_veltrack']:g}",
         f"resonance={sfz_cfg['resonance']:g}",
+        "fil2_type=hpf_2p",
+        f"cutoff2={sfz_cfg.get('hpf_hz', 35.0):g}",
         f"ampeg_attack={sfz_cfg['ampeg_attack']:g}",
         f"ampeg_release={sfz_cfg['ampeg_release']:g}",
-        f"eq1_freq=110 eq1_bw=1.0 eq1_gain={sfz_cfg['eq1_db']:.2f}",
-        f"eq2_freq=750 eq2_bw=1.0 eq2_gain={sfz_cfg['eq2_db']:.2f}",
-        f"eq3_freq=4000 eq3_bw=1.0 eq3_gain={sfz_cfg['eq3_db']:.2f}",
+        f"eq1_freq={sfz_cfg.get('eq1_freq', 110.0):g} eq1_bw=1.0 eq1_gain={sfz_cfg['eq1_db']:.2f}",
+        f"eq2_freq={sfz_cfg.get('eq2_freq', 750.0):g} eq2_bw=1.0 eq2_gain={sfz_cfg['eq2_db']:.2f}",
+        f"eq3_freq={sfz_cfg.get('eq3_freq', 4000.0):g} eq3_bw=1.0 eq3_gain={sfz_cfg['eq3_db']:.2f}",
         "<group>",
     ]
     keys = sorted(samples)
@@ -217,6 +227,7 @@ def _write_seed_sfz_from_cfg(out_sfz, seed_sfz_path, sfz_cfg, keyboard, volume_d
     body_lines = []
     strip_prefixes = (
         "default_path=", "cutoff=", "fil_type=", "fil_veltrack=",
+        "fil2_type=", "cutoff2=",
         "resonance=", "eq1_", "eq2_", "eq3_",
         "lfo01_pitch=", "lfo01_freq=",
         "<control>", "<global>",
@@ -261,11 +272,13 @@ def _write_seed_sfz_from_cfg(out_sfz, seed_sfz_path, sfz_cfg, keyboard, volume_d
         f"cutoff={sfz_cfg['cutoff_hz']:g}",
         f"fil_veltrack={sfz_cfg['fil_veltrack']:g}",
         f"resonance={sfz_cfg['resonance']:g}",
+        "fil2_type=hpf_2p",
+        f"cutoff2={sfz_cfg.get('hpf_hz', 35.0):g}",
         f"ampeg_attack={sfz_cfg['ampeg_attack']:g}",
         f"ampeg_release={sfz_cfg['ampeg_release']:g}",
-        f"eq1_freq=110 eq1_bw=1.0 eq1_gain={sfz_cfg['eq1_db']:.2f}",
-        f"eq2_freq=750 eq2_bw=1.0 eq2_gain={sfz_cfg['eq2_db']:.2f}",
-        f"eq3_freq=4000 eq3_bw=1.0 eq3_gain={sfz_cfg['eq3_db']:.2f}",
+        f"eq1_freq={sfz_cfg.get('eq1_freq', 110.0):g} eq1_bw=1.0 eq1_gain={sfz_cfg['eq1_db']:.2f}",
+        f"eq2_freq={sfz_cfg.get('eq2_freq', 750.0):g} eq2_bw=1.0 eq2_gain={sfz_cfg['eq2_db']:.2f}",
+        f"eq3_freq={sfz_cfg.get('eq3_freq', 4000.0):g} eq3_bw=1.0 eq3_gain={sfz_cfg['eq3_db']:.2f}",
     ]
     if vib_cents > 0.1:
         header += [
@@ -298,8 +311,119 @@ def _phrase_for_keyboard(kb_cn, seed_instrument="none"):
     return bst.pedal_phrase()
 
 
+def _estimate_stem_median_midi(wav_path):
+    """Estimate the median pitched MIDI note of the loudest 5s slice of a cleaned stem."""
+    try:
+        import librosa
+        import perceptual_eval as pe
+        y = pe._load_active_slice(wav_path, sr=22050, max_sec=5.0)
+        if len(y) < 4096:
+            return None
+        f0 = librosa.yin(y, fmin=45.0, fmax=1600.0, sr=22050, frame_length=2048, hop_length=512)
+        rms = librosa.feature.rms(y=y, frame_length=2048, hop_length=512)[0]
+        m = min(len(f0), len(rms))
+        f0, rms = f0[:m], rms[:m]
+        rms_med = float(np.median(rms))
+        mask = (rms >= rms_med) & (f0 >= 50.0) & (f0 <= 1500.0) & np.isfinite(f0)
+        if int(np.sum(mask)) < 5:
+            return None
+        midis = librosa.hz_to_midi(f0[mask])
+        return float(np.median(midis))
+    except Exception:
+        return None
+
+
+_SEED_MIDI_BOUNDS = {
+    "bass": (28, 64),
+    "acoustic_guitar": (40, 84),
+    "violin": (55, 96),
+    "flute": (60, 96),
+    "saxophone": (46, 84),
+    "piano": (36, 96),
+    "electric_piano": (36, 96),
+}
+
+
+def _pitch_match_events(events, target_midi, seed_instrument):
+    """Shift audition phrase MIDI notes to match the target stem's pitch register."""
+    if target_midi is None or not events:
+        return events
+    lo, hi = _SEED_MIDI_BOUNDS.get(seed_instrument, (36, 96))
+    notes = [m for _, _, m, _ in events]
+    phrase_med = float(np.median(notes))
+    shift = int(round(float(target_midi) - phrase_med))
+    min_n, max_n = min(notes), max(notes)
+    shift = max(shift, lo - min_n)
+    shift = min(shift, hi - max_n)
+    return [(s, d, int(np.clip(m + shift, lo, hi)), v) for (s, d, m, v) in events]
+
+
+def _clamp_events_to_seed(events, seed_instrument):
+    lo, hi = _SEED_MIDI_BOUNDS.get(seed_instrument, (36, 96))
+    return [(s, d, int(np.clip(m, lo, hi)), v) for (s, d, m, v) in events]
+
+
+def _transcribe_stem_phrase(cleaned_wav, stem, seed_instrument, kb_cn="右手"):
+    """Transcribe the loudest 5s slice of a cleaned stem into a playable MIDI event list."""
+    try:
+        import librosa
+        import perceptual_eval as pe
+        sr = 22050
+        y = pe._load_active_slice(cleaned_wav, sr=sr, max_sec=5.0)
+        if len(y) < 4096:
+            return _pitch_match_events(_phrase_for_keyboard(kb_cn, seed_instrument=seed_instrument), None, seed_instrument)
+
+        is_bass = (stem == "bass" or seed_instrument == "bass")
+        fmin, fmax = (40.0, 450.0) if is_bass else (80.0, 1400.0)
+        onsets = librosa.onset.onset_detect(y=y, sr=sr, units="time", backtrack=True, delta=0.07)
+        if len(onsets) < 3:
+            onsets = np.arange(0.0, 4.5, 0.45)
+
+        g_rms = float(np.sqrt(np.mean(y ** 2))) + 1e-12
+        lo, hi = _SEED_MIDI_BOUNDS.get(seed_instrument, (36, 96))
+        raw_events = []
+        for idx in range(len(onsets)):
+            t0 = float(onsets[idx])
+            t1 = float(onsets[idx + 1]) if idx + 1 < len(onsets) else 5.0
+            t1 = min(5.0, t1)
+            if t1 - t0 < 0.08:
+                continue
+            i0, i1 = int(round(t0 * sr)), int(round(t1 * sr))
+            seg = y[i0:i1]
+            if len(seg) < 512:
+                continue
+            seg_rms = float(np.sqrt(np.mean(seg ** 2))) + 1e-12
+            if seg_rms < 0.15 * g_rms:
+                continue
+            flen = min(2048, len(seg))
+            if flen < 512:
+                continue
+            f0 = librosa.yin(seg, fmin=fmin, fmax=fmax, sr=sr, frame_length=flen)
+            voiced = f0[(f0 >= fmin * 1.05) & (f0 <= fmax * 0.95) & np.isfinite(f0)]
+            if len(voiced) == 0:
+                continue
+            midi_note = int(np.clip(round(float(np.median(librosa.hz_to_midi(voiced)))), lo, hi))
+            dur = float(min(1.6, max(0.14, t1 - t0)))
+            vel = float(np.clip(0.45 + 0.45 * (seg_rms / (g_rms + 1e-8)), 0.45, 0.95))
+            raw_events.append((seg_rms, round(t0, 4), round(dur, 4), midi_note, round(vel, 3)))
+
+        if len(raw_events) > 28:
+            raw_events.sort(key=lambda x: x[0], reverse=True)
+            raw_events = raw_events[:28]
+            raw_events.sort(key=lambda x: x[1])
+
+        events = [(t0, dur, m, vel) for (_rms, t0, dur, m, vel) in raw_events]
+        if len(events) >= 2:
+            return events
+    except Exception:
+        pass
+    target_midi = _estimate_stem_median_midi(cleaned_wav)
+    return _pitch_match_events(_phrase_for_keyboard(kb_cn, seed_instrument=seed_instrument), target_midi, seed_instrument)
+
+
 def compile_and_render(song, keyboard, stem, cfg, iter_dir,
-                       cached_clean_wav=None, cached_anchors=None):
+                       cached_clean_wav=None, cached_anchors=None,
+                       cached_target_midi=None, cached_events=None):
     """Clean stem -> build SFZ (anchor_sfz or seed_sfz) -> render 1:1 via sfizz_cli."""
     import soundfile as sf
 
@@ -342,7 +466,11 @@ def compile_and_render(song, keyboard, stem, cfg, iter_dir,
             volume_db=float(seed_info.get("volume_db", 0.0)),
         )
 
-        events = _phrase_for_keyboard(kb_cn, seed_instrument=seed_name)
+        if cached_events is not None:
+            events = _clamp_events_to_seed(cached_events, seed_name)
+        else:
+            events = _transcribe_stem_phrase(cleaned_wav, stem, seed_name, kb_cn=kb_cn)
+        target_midi = cached_target_midi if cached_target_midi is not None else float(np.median([m for _, _, m, _ in events]))
         aud_wav = os.path.join(iter_dir, "audition.wav")
         render_info = nr.render_sfz(sfz_path, events, aud_wav, sr=tc.SR)
         return {
@@ -353,6 +481,8 @@ def compile_and_render(song, keyboard, stem, cfg, iter_dir,
             "cleaned_wav": cleaned_wav,
             "clean_report": clean_rep,
             "render_info": render_info,
+            "target_midi": target_midi,
+            "events": events,
             "n_anchors_kept": 0,
             "n_anchors_dropped": 0,
             "anchor_midis": [],

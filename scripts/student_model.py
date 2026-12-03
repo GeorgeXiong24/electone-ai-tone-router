@@ -32,6 +32,7 @@ KB_TO_OH = {
 
 PARAM_NAMES = [
     "cutoff_hz",
+    "hpf_hz",
     "fil_veltrack",
     "amp_veltrack",
     "ampeg_attack",
@@ -39,7 +40,23 @@ PARAM_NAMES = [
     "eq1_db",
     "eq2_db",
     "eq3_db",
+    "eq1_freq",
+    "eq2_freq",
+    "eq3_freq",
 ]
+
+_LOG_PARAMS = {"cutoff_hz", "hpf_hz", "eq1_freq", "eq2_freq", "eq3_freq"}
+
+
+def allowed_seeds_for_stem(stem):
+    """Return stem-constrained candidate seeds."""
+    if stem == "bass":
+        return ["bass"]
+    if stem == "guitar":
+        return ["acoustic_guitar", "electric_piano", "piano"]
+    if stem == "piano":
+        return ["piano", "electric_piano"]
+    return list(SEED_VOCAB)
 
 
 def _effective_bounds(param_name, seed_name):
@@ -52,22 +69,23 @@ def _effective_bounds(param_name, seed_name):
         else:
             lo = max(lo, 1500.0)
     elif param_name in ("eq1_db", "eq2_db", "eq3_db"):
-        lo, hi = -4.5, 4.5
+        lo, hi = -9.0, 9.0
         if seed_name in ("violin", "flute"):
             if param_name == "eq3_db":
-                lo = -1.5
+                lo = -3.0
             elif param_name == "eq1_db":
-                hi = 1.5
+                hi = 3.0
     return float(lo), float(hi)
 
 
 def encode_params(sfz_cfg, seed_name):
-    """Encode an SFZ config dict into normalized [0, 1]^8 targets (log-scale for cutoff_hz)."""
+    """Encode an SFZ config dict into normalized [0, 1]^11 targets (log-scale for cutoff/eq freqs)."""
     out = np.zeros(len(PARAM_NAMES), dtype=np.float32)
     for i, name in enumerate(PARAM_NAMES):
         lo, hi = _effective_bounds(name, seed_name)
-        val = float(np.clip(sfz_cfg[name], lo, hi))
-        if name == "cutoff_hz":
+        raw_val = sfz_cfg.get(name, vcs.DEFAULT_CONFIG["sfz"][name])
+        val = float(np.clip(raw_val, lo, hi))
+        if name in _LOG_PARAMS:
             norm = (np.log2(val) - np.log2(lo)) / max(1e-6, (np.log2(hi) - np.log2(lo)))
         else:
             norm = (val - lo) / max(1e-6, (hi - lo))
@@ -76,12 +94,12 @@ def encode_params(sfz_cfg, seed_name):
 
 
 def decode_params(vec_01, seed_name):
-    """Decode normalized [0, 1]^8 prediction into a validated VoiceConfig dict."""
+    """Decode normalized [0, 1]^11 prediction into a validated VoiceConfig dict."""
     sfz_cfg = dict(vcs.DEFAULT_CONFIG["sfz"])
     for i, name in enumerate(PARAM_NAMES):
         lo, hi = _effective_bounds(name, seed_name)
         p = float(np.clip(vec_01[i], 0.0, 1.0))
-        if name == "cutoff_hz":
+        if name in _LOG_PARAMS:
             val = 2.0 ** (np.log2(lo) + p * (np.log2(hi) - np.log2(lo)))
         else:
             val = lo + p * (hi - lo)
