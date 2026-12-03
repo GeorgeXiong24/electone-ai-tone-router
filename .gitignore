@@ -43,9 +43,20 @@ Desktop.ini
 
 # Large model weights, datasets, and audio artifacts
 *.pt
+*.bin
+*.safetensors
+*.onnx
+*.ckpt
 *.npz
 *.wav
 *.flac
 *.mp3
+*.mid
+*.midi
+*.cantabileSong
+
+# Local IDE settings
+.vscode/
+.idea/
 
 training-improvement.md

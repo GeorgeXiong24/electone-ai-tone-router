@@ -19,7 +19,8 @@ CKPT_12 = os.path.join(_cache_env.WORKSPACE, "ai_trainer", "models", "student_ph
 CKPT_13 = os.path.join(_cache_env.WORKSPACE, "ai_trainer", "models", "student_phase13.pt")
 METRICS_13 = os.path.join(_cache_env.WORKSPACE, "ai_trainer", "models", "student_phase13_metrics.json")
 NPZ_PATH = os.path.join(_cache_env.WORKSPACE, "ai_trainer", "datasets", "synthetic_phase12.npz")
-DEFAULT_TRAJ_DIR = os.path.join(_cache_env.WORKSPACE, "ai_trainer", "trajectories")
+DEFAULT_TRAJ_DIR = os.path.join(_cache_env.WORKSPACE, "ai_trainer", "trajectories_v5")
+DEFAULT_MANIFEST = os.path.join(_cache_env.WORKSPACE, "ai_trainer", "verified_stem_seeds.json")
 
 
 def _extract_multi_windows(wav_path, sr=22050, n_win=3):
@@ -46,9 +47,11 @@ def _extract_multi_windows(wav_path, sr=22050, n_win=3):
     return [af.extract_features(y[i:i + win], sr=sr) for i in chosen]
 
 
-def load_real_trajectories(feat_mean, feat_std, traj_dirs):
+def load_real_trajectories(feat_mean, feat_std, traj_dirs, manifest_path=DEFAULT_MANIFEST):
+    manifest = json.load(open(manifest_path, encoding="utf-8")) if (manifest_path and os.path.isfile(manifest_path)) else {}
     primary_docs = {}
     all_docs = []
+    skipped_low_q = 0
     for d_idx, tdir in enumerate(traj_dirs):
         tglob = os.path.join(tdir, "*", "*_trajectory.json")
         for tp in sorted(glob.glob(tglob)):
@@ -71,22 +74,37 @@ def load_real_trajectories(feat_mean, feat_std, traj_dirs):
             if not cleaned_wav or not os.path.isfile(cleaned_wav):
                 continue
 
+            # Quality gate: exclude failed / low-scoring trajectories
+            best_ms = float(d.get("best_match_score", 0.0))
+            best_ls = float(d.get("best_local_score", 0.0))
+            if best_ms < 5.5 or best_ls < 55.0:
+                skipped_low_q += 1
+                continue
+
+            m_entry = manifest.get(f"{d.get('song', '')}|{d.get('stem', '')}", {})
+            if m_entry.get("status") == "bleed_exclude":
+                skipped_low_q += 1
+                continue
+
             all_docs.append(d)
             key = (d.get("song", ""), d.get("keyboard", ""), d.get("stem", ""))
             rank = (
                 1 if d.get("converged") else 0,
-                float(d.get("best_match_score", 0.0)),
-                float(d.get("best_local_score", 0.0)),
+                best_ms,
+                best_ls,
                 d_idx,
             )
             if key not in primary_docs or rank > primary_docs[key][0]:
                 primary_docs[key] = (rank, d)
 
     keys = sorted(primary_docs.keys())
+    # Song-level 85/15 train/val split (zero same-song leakage across stems)
+    songs = sorted({k[0] for k in keys})
     rng = np.random.default_rng(42)
-    perm = rng.permutation(len(keys))
-    n_val = max(1, int(round(0.15 * len(keys)))) if len(keys) >= 6 else 0
-    val_keys = {keys[i] for i in perm[:n_val]}
+    perm = rng.permutation(len(songs))
+    n_val_songs = max(1, int(round(0.15 * len(songs)))) if len(songs) >= 6 else 0
+    val_songs = {songs[i] for i in perm[:n_val_songs]}
+    val_keys = {k for k in keys if k[0] in val_songs}
 
     # Cache extracted features by cleaned_wav path
     feat_cache = {}
@@ -96,8 +114,8 @@ def load_real_trajectories(feat_mean, feat_std, traj_dirs):
             feat_cache[wav_path] = _extract_multi_windows(wav_path, n_win=3)
         return feat_cache[wav_path]
 
-    tr_X, tr_ys, tr_yp, tr_w = [], [], [], []
-    va_X, va_ys, va_yp = [], [], []
+    tr_X, tr_ys, tr_yp, tr_w, tr_smask = [], [], [], [], []
+    va_X, va_ys, va_yp, va_smask, va_stems = [], [], [], [], []
     for key in keys:
         d = primary_docs[key][1]
         traj = d["trajectory"]
@@ -108,7 +126,12 @@ def load_real_trajectories(feat_mean, feat_std, traj_dirs):
         kb_oh = sm.KB_TO_OH.get(d.get("keyboard", "right"), sm.KB_TO_OH["right"])
         ys = sm.SEED_TO_IDX[seed_name]
         yp_win = sm.encode_params(cfg["sfz"], seed_name)
-        q_weight = 1.6 if d.get("converged") else max(0.5, 0.4 + 0.1 * float(d.get("best_match_score", 0.0)))
+        best_ms = float(d.get("best_match_score", 0.0))
+        q_weight = 1.8 if d.get("converged") else float(np.clip(0.5 + 0.35 * (best_ms - 5.5), 0.5, 1.5))
+
+        m_entry = manifest.get(f"{d.get('song', '')}|{d.get('stem', '')}", {})
+        is_verified_seed = (m_entry.get("status") == "verified" and m_entry.get("seed") == seed_name)
+        s_mask = 1.0 if is_verified_seed else 0.0
 
         feats = get_feats(win_entry["cleaned_wav"])
         if key in val_keys:
@@ -116,6 +139,8 @@ def load_real_trajectories(feat_mean, feat_std, traj_dirs):
             va_X.append(np.concatenate([xn, kb_oh]).astype(np.float32))
             va_ys.append(ys)
             va_yp.append(yp_win)
+            va_smask.append(s_mask)
+            va_stems.append(d.get("stem", "other"))
         else:
             for feat in feats:
                 xn = (feat - feat_mean) / feat_std
@@ -123,8 +148,9 @@ def load_real_trajectories(feat_mean, feat_std, traj_dirs):
                 tr_ys.append(ys)
                 tr_yp.append(yp_win)
                 tr_w.append(q_weight)
+                tr_smask.append(s_mask)
 
-    # Harvest parameter and cross-seed preference pairs from all trajectories (excluding val_keys)
+    # Harvest parameter and verified cross-seed preference pairs from all trajectories (excluding val_keys)
     pref_X, pref_w, pref_l = [], [], []
     spref_X, spref_w, spref_l = [], [], []
     for d in all_docs:
@@ -139,6 +165,9 @@ def load_real_trajectories(feat_mean, feat_std, traj_dirs):
         kb_oh = sm.KB_TO_OH.get(d.get("keyboard", "right"), sm.KB_TO_OH["right"])
         ys_win = sm.SEED_TO_IDX[seed_name]
         yp_win = sm.encode_params(cfg["sfz"], seed_name)
+        m_entry = manifest.get(f"{d.get('song', '')}|{d.get('stem', '')}", {})
+        is_verified_seed = (m_entry.get("status") == "verified" and m_entry.get("seed") == seed_name)
+
         feats = get_feats(win_entry["cleaned_wav"])
         xn = (feats[0] - feat_mean) / feat_std
         xin = np.concatenate([xn, kb_oh]).astype(np.float32)
@@ -157,7 +186,7 @@ def load_real_trajectories(feat_mean, feat_std, traj_dirs):
                 pref_X.append(xin)
                 pref_w.append(yp_win)
                 pref_l.append(yp_lose)
-            else:
+            elif is_verified_seed:
                 spref_X.append(xin)
                 spref_w.append(ys_win)
                 spref_l.append(sm.SEED_TO_IDX[l_seed])
@@ -166,13 +195,18 @@ def load_real_trajectories(feat_mean, feat_std, traj_dirs):
     return {
         "n_traj": len(keys),
         "n_val_traj": len(val_keys),
+        "n_val_songs": len(val_songs),
+        "skipped_low_q": skipped_low_q,
         "tr_X": np.stack(tr_X).astype(np.float32) if tr_X else np.zeros((0, 87), dtype=np.float32),
         "tr_ys": np.array(tr_ys, dtype=np.int64),
         "tr_yp": np.stack(tr_yp).astype(np.float32) if tr_yp else np.zeros((0, n_p), dtype=np.float32),
         "tr_w": np.array(tr_w, dtype=np.float32),
+        "tr_smask": np.array(tr_smask, dtype=np.float32),
         "va_X": np.stack(va_X).astype(np.float32) if va_X else np.zeros((0, 87), dtype=np.float32),
         "va_ys": np.array(va_ys, dtype=np.int64),
         "va_yp": np.stack(va_yp).astype(np.float32) if va_yp else np.zeros((0, n_p), dtype=np.float32),
+        "va_smask": np.array(va_smask, dtype=np.float32),
+        "va_stems": va_stems,
         "pref_X": np.stack(pref_X).astype(np.float32) if pref_X else np.zeros((0, 87), dtype=np.float32),
         "pref_w": np.stack(pref_w).astype(np.float32) if pref_w else np.zeros((0, n_p), dtype=np.float32),
         "pref_l": np.stack(pref_l).astype(np.float32) if pref_l else np.zeros((0, n_p), dtype=np.float32),
@@ -240,12 +274,15 @@ def main(base_ckpt=CKPT_12, out_ckpt=CKPT_13, metrics_out=METRICS_13,
     ys_r = torch.from_numpy(real["tr_ys"]).to(device)
     yp_r = torch.from_numpy(real["tr_yp"]).to(device)
     w_r = torch.from_numpy(real["tr_w"]).to(device)
+    smask_r = torch.from_numpy(real["tr_smask"]).to(device)
 
     has_rval = len(real["va_X"]) > 0
     if has_rval:
         X_rv = torch.from_numpy(real["va_X"]).to(device)
         ys_rv = torch.from_numpy(real["va_ys"]).to(device)
         yp_rv = torch.from_numpy(real["va_yp"]).to(device)
+        smask_rv = real["va_smask"]
+        va_stems = real["va_stems"]
 
     has_pref = len(real["pref_X"]) > 0
     if has_pref:
@@ -289,7 +326,7 @@ def main(base_ckpt=CKPT_12, out_ckpt=CKPT_13, metrics_out=METRICS_13,
             loss_syn = ce_loss(s_log, bys) + 2.0 * reg_loss(p_pred, byp)
 
             sr_log, pr_pred = model(X_r)
-            l_ce = ce_none(sr_log, ys_r)
+            l_ce = ce_none(sr_log, ys_r) * smask_r
             l_reg = reg_none(pr_pred, yp_r).mean(dim=1)
             loss_real = torch.mean(w_r * (l_ce + 2.5 * l_reg))
 
@@ -320,7 +357,10 @@ def main(base_ckpt=CKPT_12, out_ckpt=CKPT_13, metrics_out=METRICS_13,
             real_mae = float(torch.abs(pr_eval - yp_r).mean().item())
             if has_rval:
                 rvs_log, rvp = model(X_rv)
-                rval_acc = float((rvs_log.argmax(dim=1) == ys_rv).float().mean().item()) * 100.0
+                v_preds = rvs_log.argmax(dim=1)
+                v_correct = (v_preds == ys_rv).cpu().numpy()
+                v_idx = np.where(smask_rv > 0.5)[0]
+                rval_acc = float(v_correct[v_idx].mean() * 100.0) if len(v_idx) > 0 else float(v_correct.mean() * 100.0)
                 rval_mae = float(torch.abs(rvp - yp_rv).mean().item())
                 sel_metric = 0.5 * rval_mae + 0.5 * real_mae
             else:
@@ -330,12 +370,25 @@ def main(base_ckpt=CKPT_12, out_ckpt=CKPT_13, metrics_out=METRICS_13,
         if syn_acc >= 95.0 and sel_metric < best_score:
             best_score = sel_metric
             best_state = {k: v.detach().cpu() for k, v in model.state_dict().items()}
+            per_stem_val = {}
+            if has_rval:
+                abs_err = torch.abs(rvp - yp_rv).mean(dim=1).cpu().numpy()
+                for st_name in ("bass", "guitar", "piano", "other"):
+                    s_idxs = [i for i, st in enumerate(va_stems) if st == st_name]
+                    if s_idxs:
+                        sv_idxs = [i for i in s_idxs if smask_rv[i] > 0.5]
+                        per_stem_val[st_name] = {
+                            "n": len(s_idxs),
+                            "seed_acc_pct": round(float(v_correct[sv_idxs].mean() * 100.0), 1) if sv_idxs else None,
+                            "param_mae": round(float(abs_err[s_idxs].mean()), 4),
+                        }
             best_stats = {
                 "best_epoch": ep,
                 "post_syn_val_acc_pct": round(syn_acc, 2),
                 "post_real_param_mae_norm": round(real_mae, 4),
                 "post_real_val_seed_acc_pct": round(rval_acc, 2),
                 "post_real_val_param_mae_norm": round(rval_mae, 4),
+                "per_stem_val": per_stem_val,
             }
 
         if ep % 40 == 0 or ep == epochs:
@@ -361,6 +414,8 @@ def main(base_ckpt=CKPT_12, out_ckpt=CKPT_13, metrics_out=METRICS_13,
         "base_ckpt": os.path.basename(base_ckpt),
         "n_trajectories": real["n_traj"],
         "n_val_trajectories": real["n_val_traj"],
+        "n_val_songs": real["n_val_songs"],
+        "skipped_low_quality": real["skipped_low_q"],
         "n_real_samples": int(len(real["tr_X"])),
         "n_pref_pairs": int(len(real["pref_X"])),
         "n_cross_seed_pref_pairs": int(len(real["spref_X"])),

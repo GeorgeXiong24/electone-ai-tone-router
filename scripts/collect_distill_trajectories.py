@@ -18,14 +18,15 @@ import teacher_loop as tl  # noqa: E402
 
 CKPT_13 = os.path.join(_cache_env.WORKSPACE, "ai_trainer", "models", "student_phase13.pt")
 CKPT_12 = os.path.join(_cache_env.WORKSPACE, "ai_trainer", "models", "student_phase12.pt")
-TRAJ_ROOT = os.path.join(_cache_env.WORKSPACE, "ai_trainer", "trajectories")
+TRAJ_ROOT = os.path.join(_cache_env.WORKSPACE, "ai_trainer", "trajectories_v5")
+DEFAULT_MANIFEST = os.path.join(_cache_env.WORKSPACE, "ai_trainer", "verified_stem_seeds.json")
 
 
 def _default_ckpt():
     return CKPT_13 if os.path.isfile(CKPT_13) else CKPT_12
 
 
-def _has_deep_trajectory(song, kb, stem, traj_root):
+def _has_deep_trajectory(song, kb, stem, traj_root, protocol_tag="deep_v5"):
     slug = tone_paths.song_slug(song)
     kb_ascii = tone_paths.ascii_keyboard(tl.vcs._KB_MAP.get(kb, kb))
     p = os.path.join(traj_root, slug, f"{kb_ascii}_{stem}_trajectory.json")
@@ -33,7 +34,7 @@ def _has_deep_trajectory(song, kb, stem, traj_root):
         return False
     try:
         d = json.load(open(p, encoding="utf-8"))
-        return d.get("protocol") == "deep_v4"
+        return d.get("protocol") == protocol_tag
     except Exception:
         return False
 
@@ -47,19 +48,20 @@ def _predict_student_cfg(model, feat_mean, feat_std, seed_vocab, device, wav_pat
         probs = torch.softmax(s_log, dim=1).squeeze(0).cpu().numpy()
         p_vec = p_pred.squeeze(0).cpu().numpy()
     allowed = set(sm.allowed_seeds_for_stem(stem))
+    student_probs = {seed_vocab[i]: float(probs[i]) for i in range(len(seed_vocab)) if seed_vocab[i] in allowed}
     best_idx = max(range(len(seed_vocab)), key=lambda i: float(probs[i]) if seed_vocab[i] in allowed else -1.0)
     pred_seed = force_seed or seed_vocab[best_idx]
     cfg = sm.decode_params(p_vec, pred_seed)
-    return pred_seed, cfg
+    return pred_seed, cfg, student_probs
 
 
-def _summarize_collection(traj_root):
+def _summarize_collection(traj_root, protocol_tag="deep_v5"):
     files = sorted(glob.glob(os.path.join(traj_root, "*", "*_trajectory.json")))
     docs = []
     for fp in files:
         try:
             d = json.load(open(fp, encoding="utf-8"))
-            if d.get("protocol") == "deep_v4":
+            if d.get("protocol") == protocol_tag:
                 docs.append(d)
         except Exception:
             continue
@@ -93,11 +95,13 @@ def _summarize_collection(traj_root):
     return summary, out_path
 
 
-def main(max_new=100, max_per_song=4, max_iters=6, accept_score=7.0,
-         workers=4, ckpt_path=None, traj_root=None, only_hardest=0,
-         use_tournament=False, songs_filter=None, source_traj_root=None):
+def main(max_new=100, max_per_song=4, max_iters=3, accept_score=6.5,
+         workers=2, ckpt_path=None, traj_root=None, only_hardest=0,
+         use_tournament=False, songs_filter=None, source_traj_root=None,
+         protocol_tag="deep_v5", use_local_opt=True, manifest_path=DEFAULT_MANIFEST):
     traj_root = traj_root or TRAJ_ROOT
     src_traj_root = source_traj_root or TRAJ_ROOT
+    manifest = json.load(open(manifest_path, encoding="utf-8")) if (manifest_path and os.path.isfile(manifest_path)) else {}
     ckpt_path = ckpt_path or _default_ckpt()
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     feat_mean, feat_std = ckpt["feat_mean"], ckpt["feat_std"]
@@ -109,7 +113,7 @@ def main(max_new=100, max_per_song=4, max_iters=6, accept_score=7.0,
     ).to(device)
     model.load_state_dict(ckpt["model_state"])
     model.eval()
-    print(f"Using student checkpoint: {os.path.basename(ckpt_path)} (hidden={hidden}, tournament={use_tournament})", flush=True)
+    print(f"Using student checkpoint: {os.path.basename(ckpt_path)} (protocol={protocol_tag}, local_opt={use_local_opt}, manifest={len(manifest)} entries)", flush=True)
 
     stems_root = os.path.join(_cache_env.WORKSPACE, "stems")
     kb_map = {"bass": "pedal", "guitar": "left", "piano": "right", "other": "right"}
@@ -120,7 +124,7 @@ def main(max_new=100, max_per_song=4, max_iters=6, accept_score=7.0,
         for fp in sorted(glob.glob(os.path.join(src_traj_root, "*", "*_trajectory.json"))):
             try:
                 d = json.load(open(fp, encoding="utf-8"))
-                if d.get("protocol") != "deep_v4":
+                if d.get("protocol") not in ("deep_v4", "deep_v5"):
                     continue
                 existing.append((
                     1 if d.get("converged") else 0,
@@ -134,7 +138,6 @@ def main(max_new=100, max_per_song=4, max_iters=6, accept_score=7.0,
                 continue
         existing.sort()
         seen = set()
-        # If songs_filter is provided alongside only_hardest, include those songs first
         forced_items = []
         if songs_filter:
             for item in existing:
@@ -147,18 +150,22 @@ def main(max_new=100, max_per_song=4, max_iters=6, accept_score=7.0,
             if (song, kb, stem) in seen:
                 continue
             seen.add((song, kb, stem))
-            if _has_deep_trajectory(song, kb, stem, traj_root):
+            m_entry = manifest.get(f"{song}|{stem}", {})
+            if m_entry.get("status") == "bleed_exclude":
+                continue
+            if _has_deep_trajectory(song, kb, stem, traj_root, protocol_tag=protocol_tag):
                 continue
             sdir = os.path.join(stems_root, song)
             p = infs._find_stem(sdir, stem)
             if not p:
                 continue
             rms_db, _ = infs._stem_activity(p)
-            force = "bass" if stem == "bass" else None
-            pred_seed, stu_cfg = _predict_student_cfg(
+            v_seed = m_entry.get("seed") if m_entry.get("status") == "verified" else None
+            force = v_seed or ("bass" if stem == "bass" else None)
+            pred_seed, stu_cfg, stu_probs = _predict_student_cfg(
                 model, feat_mean, feat_std, seed_vocab, device, p, kb, stem, force_seed=force
             )
-            candidates.append((song, kb, stem, rms_db, pred_seed, stu_cfg))
+            candidates.append((song, kb, stem, rms_db, pred_seed, stu_cfg, v_seed, stu_probs))
     else:
         songs = sorted(
             [s for s in os.listdir(stems_root) if os.path.isdir(os.path.join(stems_root, s)) and not s.startswith(".")],
@@ -170,6 +177,9 @@ def main(max_new=100, max_per_song=4, max_iters=6, accept_score=7.0,
             sdir = os.path.join(stems_root, song)
             per_song = []
             for stem in ("guitar", "piano", "other", "bass"):
+                m_entry = manifest.get(f"{song}|{stem}", {})
+                if m_entry.get("status") == "bleed_exclude":
+                    continue
                 p = infs._find_stem(sdir, stem)
                 if not p:
                     continue
@@ -177,24 +187,32 @@ def main(max_new=100, max_per_song=4, max_iters=6, accept_score=7.0,
                 if rms_db <= -32.0 or loud_pct < 10.0:
                     continue
                 kb = kb_map[stem]
-                if _has_deep_trajectory(song, kb, stem, traj_root):
+                if _has_deep_trajectory(song, kb, stem, traj_root, protocol_tag=protocol_tag):
                     continue
-                per_song.append((rms_db, song, kb, stem, p))
+                per_song.append((rms_db, song, kb, stem, p, m_entry))
             per_song.sort(reverse=True)
             for item in per_song[:max_per_song]:
-                rms_db, song, kb, stem, p = item
-                force = "bass" if stem == "bass" else None
-                pred_seed, stu_cfg = _predict_student_cfg(
+                rms_db, song, kb, stem, p, m_entry = item
+                v_seed = m_entry.get("seed") if m_entry.get("status") == "verified" else None
+                force = v_seed or ("bass" if stem == "bass" else None)
+                pred_seed, stu_cfg, stu_probs = _predict_student_cfg(
                     model, feat_mean, feat_std, seed_vocab, device, p, kb, stem, force_seed=force
                 )
-                candidates.append((song, kb, stem, rms_db, pred_seed, stu_cfg))
+                candidates.append((song, kb, stem, rms_db, pred_seed, stu_cfg, v_seed, stu_probs))
 
     targets = candidates[:max_new]
     print(f"Prepared {len(targets)} targets (total available={len(candidates)}, workers={workers}, max_iters={max_iters}, accept_score={accept_score})", flush=True)
 
+    # Pre-warm CLAP on main thread before ThreadPoolExecutor
+    try:
+        import clap_scorer as cs
+        cs._get_clap()
+    except Exception:
+        pass
+
     def run_one(idx_item):
-        idx, (song, kb, stem, rms_db, pred_seed, stu_cfg) = idx_item
-        print(f"\n=== [{idx + 1}/{len(targets)}] {song} | {kb} | {stem} (rms={rms_db}) -> student_seed={pred_seed} ===", flush=True)
+        idx, (song, kb, stem, rms_db, pred_seed, stu_cfg, v_seed, stu_probs) = idx_item
+        print(f"\n=== [{idx + 1}/{len(targets)}] {song} | {kb} | {stem} (rms={rms_db}) -> seed={pred_seed} (verified={v_seed}) ===", flush=True)
         try:
             tl.run_teacher_loop(
                 song, kb, stem,
@@ -205,10 +223,13 @@ def main(max_new=100, max_per_song=4, max_iters=6, accept_score=7.0,
                 initial_cfg=stu_cfg,
                 until_accepted=True,
                 accept_score=accept_score,
-                allow_seed_switch=True,
+                allow_seed_switch=(v_seed is None),
                 traj_root=traj_root,
                 use_tournament=use_tournament,
-                protocol_tag="deep_v4",
+                protocol_tag=protocol_tag,
+                verified_seed=v_seed,
+                use_local_opt=use_local_opt,
+                student_probs=stu_probs,
             )
             return True
         except Exception as e:
@@ -227,7 +248,7 @@ def main(max_new=100, max_per_song=4, max_iters=6, accept_score=7.0,
                     done += 1
 
     print(f"\nCollected {done}/{len(targets)} new deep trajectories.", flush=True)
-    summary, sum_path = _summarize_collection(traj_root)
+    summary, sum_path = _summarize_collection(traj_root, protocol_tag=protocol_tag)
     print(f"Collection summary saved to {sum_path}:", flush=True)
     print(json.dumps(summary, indent=2), flush=True)
 
@@ -236,14 +257,17 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Collect Student-initiated real-song teacher trajectories.")
     ap.add_argument("--max-new", type=int, default=100)
     ap.add_argument("--max-per-song", type=int, default=4)
-    ap.add_argument("--max-iters", type=int, default=6)
-    ap.add_argument("--accept-score", type=float, default=7.0)
-    ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--max-iters", type=int, default=3)
+    ap.add_argument("--accept-score", type=float, default=6.5)
+    ap.add_argument("--workers", type=int, default=2)
     ap.add_argument("--checkpoint", default=None)
     ap.add_argument("--traj-root", default=None)
     ap.add_argument("--source-traj-root", default=None)
     ap.add_argument("--only-hardest", type=int, default=0)
     ap.add_argument("--use-tournament", action="store_true")
+    ap.add_argument("--protocol", default="deep_v5")
+    ap.add_argument("--no-local-opt", action="store_true")
+    ap.add_argument("--manifest", default=DEFAULT_MANIFEST)
     ap.add_argument("--songs", default=None, help="Comma-separated song names filter")
     args = ap.parse_args()
     songs_filter = [s.strip() for s in args.songs.split(",") if s.strip()] if args.songs else None
@@ -259,4 +283,7 @@ if __name__ == "__main__":
         use_tournament=args.use_tournament,
         songs_filter=songs_filter,
         source_traj_root=args.source_traj_root,
+        protocol_tag=args.protocol,
+        use_local_opt=(not args.no_local_opt),
+        manifest_path=args.manifest,
     )

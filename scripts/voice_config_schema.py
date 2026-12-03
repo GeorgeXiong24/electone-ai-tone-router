@@ -81,7 +81,7 @@ DEFAULT_CONFIG = {
 }
 
 ALLOWED_ENGINES = {"anchor_sfz", "seed_sfz", "vital_wavetable", "piano_seed"}
-ALLOWED_SEEDS = {"none", "piano", "electric_piano", "acoustic_guitar", "bass", "violin", "flute", "saxophone"}
+ALLOWED_SEEDS = {"none", "piano", "electric_piano", "acoustic_guitar", "bass", "violin", "strings_ensemble", "flute", "saxophone"}
 SEED_REGISTRY_PATH = os.path.join(_cache_env.WORKSPACE, "libraries", "seed_registry.json")
 
 _KB_MAP = {
@@ -134,8 +134,8 @@ def validate_and_clamp(cfg):
 
     # Instrument-preserving bounds for seed_sfz so EQ/filter sculpts color without destroying identity
     if out["engine"] == "seed_sfz":
-        if out["seed_instrument"] in ("violin", "flute"):
-            min_cut = 6500.0
+        if out["seed_instrument"] in ("violin", "strings_ensemble", "flute"):
+            min_cut = 4500.0
         elif out["seed_instrument"] in ("piano", "electric_piano", "acoustic_guitar", "saxophone"):
             min_cut = 3000.0
         else:
@@ -148,9 +148,9 @@ def validate_and_clamp(cfg):
             if v < -9.0 or v > 9.0:
                 out["sfz"][eq_k] = float(np.clip(v, -9.0, 9.0))
                 clamped.append(f"sfz.{eq_k} (seed-bounds)")
-        if out["seed_instrument"] in ("violin", "flute"):
-            if out["sfz"]["eq3_db"] < -3.0:
-                out["sfz"]["eq3_db"] = -3.0
+        if out["seed_instrument"] in ("violin", "strings_ensemble", "flute"):
+            if out["sfz"]["eq3_db"] < -6.0:
+                out["sfz"]["eq3_db"] = -6.0
                 clamped.append("sfz.eq3_db (preserve-air)")
             if out["sfz"]["eq1_db"] > 3.0:
                 out["sfz"]["eq1_db"] = 3.0
@@ -294,7 +294,7 @@ def _write_seed_sfz_from_cfg(out_sfz, seed_sfz_path, sfz_cfg, keyboard, volume_d
 
 
 def _phrase_for_keyboard(kb_cn, seed_instrument="none"):
-    if seed_instrument in ("violin", "flute", "saxophone"):
+    if seed_instrument in ("violin", "strings_ensemble", "flute", "saxophone"):
         # Sustained, legato melodic phrase so bowed/wind seeds play their real sustain
         return [
             (0.0, 1.05, 64, 0.85),
@@ -337,11 +337,65 @@ _SEED_MIDI_BOUNDS = {
     "bass": (28, 64),
     "acoustic_guitar": (40, 84),
     "violin": (55, 96),
+    "strings_ensemble": (48, 96),
     "flute": (60, 96),
     "saxophone": (46, 84),
     "piano": (36, 96),
     "electric_piano": (36, 96),
 }
+
+_CHORDAL_SEEDS = {"piano", "electric_piano", "acoustic_guitar", "strings_ensemble"}
+
+
+def _transcribe_polyphonic_cqt(seg, sr, lo, hi, max_notes=4):
+    """Lightweight multi-F0 CQT peak-picking with 2nd/3rd harmonic suppression."""
+    import librosa
+    if len(seg) < 1024:
+        return []
+    n_bins = int(hi - lo + 1)
+    if n_bins < 6:
+        return []
+    C = np.abs(librosa.cqt(
+        seg, sr=sr, fmin=float(librosa.midi_to_hz(lo)),
+        n_bins=n_bins, bins_per_octave=12, hop_length=256,
+    ))
+    spec = np.median(C, axis=1)
+    if spec.max() <= 1e-8:
+        return []
+    db = 20.0 * np.log10(spec / (spec.max() + 1e-12) + 1e-12)
+    peaks = []
+    for i in range(n_bins):
+        if db[i] < -14.0:
+            continue
+        left = db[i - 1] if i > 0 else -120.0
+        right = db[i + 1] if i + 1 < n_bins else -120.0
+        if db[i] >= left and db[i] >= right:
+            midi_cand = int(lo + i)
+            # Fundamental-preference check: promote octave below if within 9.0 dB
+            if i >= 12 and (db[i] - db[i - 12]) <= 9.0:
+                midi_cand = int(lo + i - 12)
+                peaks.append((float(db[i - 12]) + 1.0, midi_cand))
+            else:
+                peaks.append((float(db[i]), midi_cand))
+    peaks.sort(reverse=True)
+
+    accepted = []
+    for db_val, midi in peaks:
+        # Suppress adjacent semitone leakage
+        if any(abs(midi - a_m) <= 1 for _d, a_m in accepted):
+            continue
+        # Suppress 2nd (+12) and 3rd (+19) harmonics if weaker by > 3 dB than fundamental
+        is_harm = False
+        for a_db, a_m in accepted:
+            if (midi - a_m) in (12, 19, 24) and (a_db - db_val) > 3.0:
+                is_harm = True
+                break
+        if is_harm:
+            continue
+        accepted.append((db_val, midi))
+        if len(accepted) >= max_notes:
+            break
+    return [m for _d, m in accepted]
 
 
 def _pitch_match_events(events, target_midi, seed_instrument):
@@ -398,18 +452,24 @@ def _transcribe_stem_phrase(cleaned_wav, stem, seed_instrument, kb_cn="右手"):
             flen = min(2048, len(seg))
             if flen < 512:
                 continue
-            f0 = librosa.yin(seg, fmin=fmin, fmax=fmax, sr=sr, frame_length=flen)
-            voiced = f0[(f0 >= fmin * 1.05) & (f0 <= fmax * 0.95) & np.isfinite(f0)]
-            if len(voiced) == 0:
-                continue
-            midi_note = int(np.clip(round(float(np.median(librosa.hz_to_midi(voiced)))), lo, hi))
             dur = float(min(1.6, max(0.14, t1 - t0)))
             vel = float(np.clip(0.45 + 0.45 * (seg_rms / (g_rms + 1e-8)), 0.45, 0.95))
-            raw_events.append((seg_rms, round(t0, 4), round(dur, 4), midi_note, round(vel, 3)))
 
-        if len(raw_events) > 28:
+            notes = []
+            if seed_instrument in _CHORDAL_SEEDS and stem != "bass":
+                cqt_hi = min(hi, 72) if seed_instrument == "acoustic_guitar" else hi
+                notes = _transcribe_polyphonic_cqt(seg, sr, lo, cqt_hi, max_notes=4)
+            if not notes:
+                f0 = librosa.yin(seg, fmin=fmin, fmax=fmax, sr=sr, frame_length=flen)
+                voiced = f0[(f0 >= fmin * 1.05) & (f0 <= fmax * 0.95) & np.isfinite(f0)]
+                if len(voiced) > 0:
+                    notes = [int(np.clip(round(float(np.median(librosa.hz_to_midi(voiced)))), lo, hi))]
+            for m_note in notes:
+                raw_events.append((seg_rms, round(t0, 4), round(dur, 4), int(m_note), round(vel, 3)))
+
+        if len(raw_events) > 64:
             raw_events.sort(key=lambda x: x[0], reverse=True)
-            raw_events = raw_events[:28]
+            raw_events = raw_events[:64]
             raw_events.sort(key=lambda x: x[1])
 
         events = [(t0, dur, m, vel) for (_rms, t0, dur, m, vel) in raw_events]

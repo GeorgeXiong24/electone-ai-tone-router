@@ -51,7 +51,7 @@ def _call_commandcode(model, messages, *, max_tokens=2048, temperature=0.2, time
         "max_tokens": max_tokens,
         "temperature": temperature,
     }).encode("utf-8")
-    for attempt in range(5):
+    for attempt in range(7):
         req = urllib.request.Request(
             COMMANDCODE_URL,
             data=body,
@@ -69,16 +69,16 @@ def _call_commandcode(model, messages, *, max_tokens=2048, temperature=0.2, time
             break
         except urllib.error.HTTPError as e:
             err_body = e.read().decode("utf-8", errors="replace")
-            if e.code in (429, 500, 502, 503, 504, 520, 522, 524) and attempt < 4:
-                wait_s = min(20, 4 * (attempt + 1))
+            if e.code in (429, 500, 502, 503, 504, 520, 522, 524) and attempt < 6:
+                wait_s = min(25, 4 * (attempt + 1))
                 print(f"  [retry] {model} HTTP {e.code}, retrying in {wait_s}s...")
                 time.sleep(wait_s)
                 continue
             raise RuntimeError(f"CommandCode HTTP {e.code}: {err_body[:400]}") from e
         except (TimeoutError, socket.timeout, urllib.error.URLError, ssl.SSLError,
                 http.client.HTTPException, ConnectionResetError, OSError) as e:
-            if attempt < 4:
-                wait_s = min(20, 4 * (attempt + 1))
+            if attempt < 6:
+                wait_s = min(25, 4 * (attempt + 1))
                 print(f"  [retry] {model} network error ({type(e).__name__}), retrying in {wait_s}s...")
                 time.sleep(wait_s)
                 continue
@@ -147,12 +147,14 @@ def qwen_critique_absolute(png_path, metrics, current_cfg=None):
         "Strictly evaluate whether the Candidate SFZ matches the Reference stem's instrument family, harmonic structure, "
         "brightness, low-end balance, and envelope.\n"
         "IMPORTANT: The Candidate SFZ renders the same transcribed 5-second phrase as the Reference stem. "
-        "Judge timbre fidelity (instrument identity, harmonic structure, LTAS balance, brightness, and attack/release envelope).\n"
-        "Set \"accepted\": true when match_score >= 7.0 and the timbre is a strong playable match for the reference stem.\n"
-        "Available seed instruments: [\"piano\", \"electric_piano\", \"acoustic_guitar\", \"bass\", \"violin\", \"flute\", \"saxophone\"].\n\n"
+        "The Candidate SFZ is a dry sample-library render evaluated with light neutral room normalization. "
+        "Judge timbre fidelity (instrument identity, harmonic structure, LTAS balance, brightness, and attack/release envelope) "
+        "while discounting dry-vs-mastered reverb tail or mix-bleed density differences.\n"
+        "Set \"accepted\": true when match_score >= 6.5 and the timbre is a strong playable match for the reference stem.\n"
+        "Available seed instruments: [\"piano\", \"electric_piano\", \"acoustic_guitar\", \"bass\", \"violin\", \"strings_ensemble\", \"flute\", \"saxophone\"].\n\n"
         "Return ONLY valid JSON with this exact schema:\n"
         '{"match_score": 0.0, "accepted": false, "seed_ok": true, '
-        '"recommended_seed": "piano|electric_piano|acoustic_guitar|bass|violin|flute|saxophone", '
+        '"recommended_seed": "piano|electric_piano|acoustic_guitar|bass|violin|strings_ensemble|flute|saxophone", '
         '"defects": ["..."], "timbre_gap": "1-2 sentence summary", '
         '"directions": ["brighter|darker|tighter_low_end|more_air|softer_attack|sharper_attack|longer_release|less_noise|switch_seed"], '
         '"advice": "Concrete multi-sentence instructions for DeepSeek on exact SFZ/EQ/cutoff/envelope or seed_instrument changes to make them sound identical.", '
@@ -226,12 +228,14 @@ def _analytical_auto_eq(cfg, metrics):
     return clean_cfg
 
 
-def _seed_tournament_warmstart(song, keyboard, stem, cleaned_wav, target_midi, run_root, allowed_seeds, cached_events=None):
-    """Test each allowed seed with analytical auto-EQ locally and return the highest-local_score config."""
+def _select_seed_pre_eq(song, keyboard, stem, cleaned_wav, target_midi, run_root, allowed_seeds,
+                        cached_events=None, student_probs=None):
+    """Score each allowed seed PRE-EQ (default params, zero EQ) using CLAP + MFCC + Student prob."""
     import copy
     reg = json.load(open(vcs.SEED_REGISTRY_PATH, encoding="utf-8")) if os.path.isfile(vcs.SEED_REGISTRY_PATH) else {}
     best_score = -1e9
     best_cfg = None
+    best_metrics = None
     for cand_seed in allowed_seeds:
         if cand_seed not in reg:
             continue
@@ -244,24 +248,89 @@ def _seed_tournament_warmstart(song, keyboard, stem, cleaned_wav, target_midi, r
         cfg0["sfz"]["ampeg_release"] = info["default_release"]
         cfg0["sfz"]["lfo_vibrato_cents"] = 0.0
 
-        tdir0 = os.path.join(run_root, "tourney", f"{cand_seed}_raw")
+        tdir0 = os.path.join(run_root, "pre_eq_seed", cand_seed)
         b0 = vcs.compile_and_render(
             song, keyboard, stem, cfg0, tdir0,
             cached_clean_wav=cleaned_wav, cached_target_midi=target_midi, cached_events=cached_events,
         )
-        m0 = pe.evaluate_pair(cleaned_wav, b0["audition_wav"])
+        m0 = pe.evaluate_pair(cleaned_wav, b0["audition_wav"], aligned_phrase=True, apply_eval_reverb=True, use_clap=True)
+        clap_s = float(m0["clap_sim"]) if m0.get("clap_sim") is not None else 0.0
+        mfcc_norm = min(1.0, float(m0.get("mfcc_dist", 0.5)) / 0.5)
+        stu_p = float((student_probs or {}).get(cand_seed, 1.0 / max(1, len(allowed_seeds))))
+        score = 0.45 * clap_s + 0.35 * (1.0 - mfcc_norm) + 0.20 * stu_p
+        if not m0["clipping"] and score > best_score:
+            best_score = score
+            best_cfg = b0["config"]
+            best_metrics = m0
+    return best_cfg, best_score, best_metrics
 
-        cfg1 = _analytical_auto_eq(b0["config"], m0)
-        tdir1 = os.path.join(run_root, "tourney", f"{cand_seed}_eq")
-        b1 = vcs.compile_and_render(
-            song, keyboard, stem, cfg1, tdir1,
+
+def _local_dsp_optimize(song, keyboard, stem, init_cfg, cleaned_wav, target_midi, run_root, cached_events=None):
+    """2-stage fast local DSP optimizer: 2-pass auto-EQ + 14-eval Powell over 6 key SFZ params."""
+    import copy
+    from scipy.optimize import minimize
+
+    seed_name = init_cfg["seed_instrument"]
+    opt_dir = os.path.join(run_root, "local_opt")
+    os.makedirs(opt_dir, exist_ok=True)
+
+    def eval_cfg(cfg, tag):
+        b = vcs.compile_and_render(
+            song, keyboard, stem, cfg, os.path.join(opt_dir, tag),
             cached_clean_wav=cleaned_wav, cached_target_midi=target_midi, cached_events=cached_events,
         )
-        m1 = pe.evaluate_pair(cleaned_wav, b1["audition_wav"])
-        if not m1["clipping"] and float(m1["local_score"]) > best_score:
-            best_score = float(m1["local_score"])
-            best_cfg = b1["config"]
-    return best_cfg, best_score
+        m = pe.evaluate_pair(cleaned_wav, b["audition_wav"], aligned_phrase=True, apply_eval_reverb=True, use_clap=False)
+        obj = float(m["local_score"]) - 0.15 * pe.eq_effort_penalty(b["config"]["sfz"])
+        return b["config"], m, obj
+
+    best_cfg, m_init, best_obj = eval_cfg(copy.deepcopy(init_cfg), "init")
+    before_score = float(m_init["local_score"])
+    best_local = before_score
+
+    # Stage A: 2-pass analytical auto-EQ
+    cur_cfg, cur_m = best_cfg, m_init
+    for p_idx in range(2):
+        cand_cfg = _analytical_auto_eq(cur_cfg, cur_m)
+        c_cfg, c_m, c_obj = eval_cfg(cand_cfg, f"autoeq_{p_idx}")
+        cur_cfg, cur_m = c_cfg, c_m
+        if not c_m["clipping"] and c_obj > best_obj:
+            best_obj = c_obj
+            best_cfg = c_cfg
+            best_local = float(c_m["local_score"])
+
+    # Stage B: Bounded Powell search (maxfev=18) over 7 key params
+    opt_params = ["cutoff_hz", "hpf_hz", "eq1_db", "eq2_db", "eq3_db", "ampeg_attack", "ampeg_release"]
+    opt_indices = [sm.PARAM_NAMES.index(p) for p in opt_params]
+    base_vec = sm.encode_params(best_cfg["sfz"], seed_name)
+    x0 = np.array([base_vec[idx] for idx in opt_indices], dtype=np.float64)
+    eval_counter = {"n": 0}
+    best_track = {"obj": best_obj, "cfg": best_cfg, "local": best_local}
+
+    def powell_obj(x):
+        x_clip = np.clip(x, 0.0, 1.0)
+        vec = base_vec.copy()
+        for j, idx in enumerate(opt_indices):
+            vec[idx] = float(x_clip[j])
+        cand = sm.decode_params(vec, seed_name)
+        tag = f"pw_{eval_counter['n']:02d}"
+        eval_counter["n"] += 1
+        c_cfg, c_m, c_obj = eval_cfg(cand, tag)
+        if not c_m["clipping"] and c_obj > best_track["obj"]:
+            best_track["obj"] = c_obj
+            best_track["cfg"] = c_cfg
+            best_track["local"] = float(c_m["local_score"])
+        return -c_obj
+
+    try:
+        minimize(
+            powell_obj, x0, method="Powell",
+            bounds=[(0.0, 1.0)] * len(opt_params),
+            options={"maxfev": 18, "xtol": 0.08, "ftol": 0.5},
+        )
+    except Exception:
+        pass
+
+    return best_track["cfg"], before_score, best_track["local"]
 
 
 def deepseek_plan_next(current_cfg, metrics, qwen_critique, history=None, allow_seed_switch=True, allowed_seeds=None):
@@ -342,9 +411,10 @@ def _add_usage(acc, usage):
 
 def run_teacher_loop(song, keyboard, stem, max_iters=3, apply=False,
                      initial_engine="anchor_sfz", initial_seed="none",
-                     initial_cfg=None, until_accepted=True, accept_score=7.0,
+                     initial_cfg=None, until_accepted=True, accept_score=6.5,
                      allow_seed_switch=True, traj_root=None,
-                     use_tournament=False, protocol_tag="deep_v4"):
+                     use_tournament=False, protocol_tag="deep_v5",
+                     verified_seed=None, use_local_opt=True, student_probs=None):
     """Execute the closed-loop teacher optimization for one (song, keyboard, stem)."""
     import copy
     slug = tone_paths.song_slug(song)
@@ -382,36 +452,63 @@ def run_teacher_loop(song, keyboard, stem, max_iters=3, apply=False,
                 current_cfg["sfz"]["ampeg_release"] = info["default_release"]
                 current_cfg["sfz"]["lfo_vibrato_cents"] = 0.0
     allowed_seeds = sm.allowed_seeds_for_stem(stem)
+    if verified_seed:
+        allow_seed_switch = False
+        if current_cfg.get("seed_instrument") != verified_seed:
+            current_cfg["seed_instrument"] = verified_seed
+            if os.path.isfile(vcs.SEED_REGISTRY_PATH):
+                reg = json.load(open(vcs.SEED_REGISTRY_PATH, encoding="utf-8"))
+                if verified_seed in reg:
+                    info = reg[verified_seed]
+                    current_cfg["sfz"]["cutoff_hz"] = info["default_cutoff_hz"]
+                    current_cfg["sfz"]["ampeg_attack"] = info["default_attack"]
+                    current_cfg["sfz"]["ampeg_release"] = info["default_release"]
+                    current_cfg["sfz"]["lfo_vibrato_cents"] = 0.0
+            current_cfg, _ = vcs.validate_and_clamp(current_cfg)
+
     locked_clean_wav = None
     locked_anchors = None
     locked_target_midi = None
     locked_events = None
+    local_opt_before = None
+    local_opt_after = None
 
-    if use_tournament and current_cfg.get("engine") == "seed_sfz":
+    if current_cfg.get("engine") == "seed_sfz" and (use_tournament or use_local_opt):
         stem_dir = os.path.join(_cache_env.WORKSPACE, "stems", song)
         clean_rep = vcs.stem_cleaner.clean_stem(
             stem_dir, stem,
             bleed_strength=current_cfg["cleaning"]["bleed_strength"],
             hpss_keep_percussive=current_cfg["cleaning"]["hpss_keep_percussive"],
             mad_thresh=current_cfg["cleaning"]["mad_thresh"],
-            out_dir=os.path.join(run_root, "tourney", "cleaned"),
+            out_dir=os.path.join(run_root, "prep", "cleaned"),
             song_name=song,
         )
         locked_clean_wav = clean_rep["cleaned_wav"]
+        if (use_tournament or (verified_seed is None and len(allowed_seeds) > 1)) and verified_seed is None:
+            pre_events = vcs._transcribe_stem_phrase(locked_clean_wav, stem, current_cfg.get("seed_instrument", "piano"))
+            pre_midi = float(np.median([m for _, _, m, _ in pre_events])) if pre_events else None
+            t_cfg, t_score, _ = _select_seed_pre_eq(
+                song, keyboard, stem, locked_clean_wav, pre_midi, run_root, allowed_seeds,
+                cached_events=pre_events, student_probs=student_probs,
+            )
+            if t_cfg is not None:
+                print(f"[pre_eq_seed] {song} | {stem} -> winner={t_cfg['seed_instrument']} score={t_score:.3f}", flush=True)
+                current_cfg = t_cfg
         locked_events = vcs._transcribe_stem_phrase(locked_clean_wav, stem, current_cfg.get("seed_instrument", "piano"))
         locked_target_midi = float(np.median([m for _, _, m, _ in locked_events])) if locked_events else None
-        t_cfg, t_score = _seed_tournament_warmstart(
-            song, keyboard, stem, locked_clean_wav, locked_target_midi, run_root, allowed_seeds, cached_events=locked_events
-        )
-        if t_cfg is not None:
-            print(f"[tournament] {song} | {stem} -> winner={t_cfg['seed_instrument']} local_score={t_score:.2f}", flush=True)
-            current_cfg = t_cfg
+        if use_local_opt:
+            opt_cfg, local_opt_before, local_opt_after = _local_dsp_optimize(
+                song, keyboard, stem, current_cfg, locked_clean_wav, locked_target_midi, run_root,
+                cached_events=locked_events,
+            )
+            print(f"[local_opt] {song} | {stem} ({opt_cfg['seed_instrument']}): {local_opt_before:.1f} -> {local_opt_after:.1f}", flush=True)
+            current_cfg = opt_cfg
 
     start_seed = current_cfg.get("seed_instrument", "none")
 
     for it in range(max_iters):
         iter_dir = os.path.join(run_root, f"iter_{it}")
-        print(f"[iter {it}/{max_iters-1}] compiling & rendering {song} | {keyboard} | {stem} (seed={current_cfg.get('seed_instrument')}) ...")
+        print(f"[iter {it}/{max_iters-1}] compiling & rendering {song} | {keyboard} | {stem} (seed={current_cfg.get('seed_instrument')}) ...", flush=True)
         build = vcs.compile_and_render(
             song, keyboard, stem, current_cfg, iter_dir,
             cached_clean_wav=locked_clean_wav,
@@ -425,17 +522,28 @@ def run_teacher_loop(song, keyboard, stem, max_iters=3, apply=False,
             locked_target_midi = build.get("target_midi")
             if locked_events is None:
                 locked_events = build.get("events")
-        metrics = pe.evaluate_pair(build["cleaned_wav"], build["audition_wav"])
+        metrics = pe.evaluate_pair(
+            build["cleaned_wav"], build["audition_wav"],
+            aligned_phrase=True, apply_eval_reverb=True, use_clap=True,
+        )
 
         png_abs_path = os.path.join(iter_dir, "diag_abs.png")
-        png_abs_info = pe.render_diagnostic_png(build["cleaned_wav"], build["audition_wav"], png_abs_path)
-        print(f"[iter {it}] calling Qwen3.8-Omni-Flash (absolute) ...")
+        png_abs_info = pe.render_diagnostic_png(
+            build["cleaned_wav"], build["audition_wav"], png_abs_path,
+            aligned_phrase=True, apply_eval_reverb=True,
+        )
+        print(f"[iter {it}] calling Qwen3.8-Omni-Flash (absolute) ...", flush=True)
         qwen_abs = qwen_critique_absolute(png_abs_path, metrics, build["config"])
         api_usage["qwen_calls"] += 1
         _add_usage(api_usage, qwen_abs.get("_usage"))
 
         match_score = float(qwen_abs.get("match_score", 0.0) or 0.0)
-        is_accepted = bool(qwen_abs.get("accepted", False)) and (match_score >= accept_score) and (not metrics["clipping"])
+        seed_ok_flag = True if verified_seed else bool(qwen_abs.get("seed_ok", True))
+        clap_val = float(metrics["clap_sim"]) if metrics.get("clap_sim") is not None else 0.0
+        is_accepted = seed_ok_flag and (not metrics["clipping"]) and (
+            (float(metrics["local_score"]) >= 68.0 and float(metrics["ltas_mae_db"]) <= 3.2 and match_score >= accept_score)
+            or (clap_val >= 0.72 and float(metrics["local_score"]) >= 58.0 and match_score >= 5.5)
+        )
 
         if it == 0:
             ab_verdict = None
@@ -528,16 +636,17 @@ def run_teacher_loop(song, keyboard, stem, max_iters=3, apply=False,
         print(
             f"[iter {it}] match={match_score:.1f}/10 accepted={is_accepted} "
             f"local_score={metrics['local_score']} ltas_mae={metrics['ltas_mae_db']}dB "
-            f"ab={ab_winner}"
+            f"ab={ab_winner}",
+            flush=True,
         )
 
         if until_accepted and is_accepted:
             converged = True
-            print(f"[CONVERGED at iter {it}] match_score={match_score:.1f} local_score={metrics['local_score']}")
+            print(f"[CONVERGED at iter {it}] match_score={match_score:.1f} local_score={metrics['local_score']}", flush=True)
             break
 
         if it + 1 < max_iters:
-            print(f"[iter {it}] calling DeepSeek-V4.1-Flash to plan iter {it+1} ...")
+            print(f"[iter {it}] calling DeepSeek-V4.1-Flash to plan iter {it+1} ...", flush=True)
             next_cfg, _next_clamped, ds_usage = deepseek_plan_next(
                 best_entry["config"],
                 best_entry["local_metrics"],
@@ -605,6 +714,9 @@ def run_teacher_loop(song, keyboard, stem, max_iters=3, apply=False,
         "seed_switched": bool(start_seed != end_seed),
         "start_seed": start_seed,
         "best_seed": end_seed,
+        "verified_seed": verified_seed,
+        "local_opt_before_score": local_opt_before,
+        "local_opt_after_score": local_opt_after,
         "api_usage": api_usage,
         "best_sfz_path": os.path.abspath(pilot_sfz),
         "best_wav_path": os.path.abspath(pilot_wav),

@@ -68,8 +68,94 @@ def _spectral_tilt(bands, ltas_db):
     return float(np.sum(x * y) / denom)
 
 
-def evaluate_pair(ref_wav, cand_wav, sr=22050):
-    """Compute local waveform/spectral perceptual metrics between ref and cand."""
+def _load_cand_aligned(path, target_len, sr=22050):
+    """Load candidate from start, padded or truncated to match target_len."""
+    import librosa
+    y, _ = librosa.load(path, sr=sr, mono=True)
+    if len(y) == 0:
+        return np.zeros(target_len, dtype=np.float64)
+    y = y.astype(np.float64)
+    if len(y) < target_len:
+        y = np.pad(y, (0, target_len - len(y)))
+    else:
+        y = y[:target_len]
+    return y
+
+
+def _apply_neutral_eval_reverb(y_cand, y_ref, sr=22050):
+    """Apply light neutral room reverb to dry SFZ eval copy (never baked into SFZ)."""
+    try:
+        from pedalboard import Reverb
+        import librosa
+        # Estimate wet_level from reference sustain/tail energy ratio
+        rms_r = librosa.feature.rms(y=y_ref, frame_length=1024, hop_length=256)[0]
+        rms_c = librosa.feature.rms(y=y_cand, frame_length=1024, hop_length=256)[0]
+        tail_r = float(np.percentile(rms_r, 35) / (np.percentile(rms_r, 90) + 1e-8))
+        tail_c = float(np.percentile(rms_c, 35) / (np.percentile(rms_c, 90) + 1e-8))
+        wet = float(np.clip(0.06 + max(0.0, tail_r - tail_c) * 0.35, 0.04, 0.20))
+        rev = Reverb(room_size=0.35, damping=0.60, wet_level=wet, dry_level=1.0)
+        y_out = rev(y_cand.astype(np.float32), sr)
+        return _normalize_rms(y_out.astype(np.float64))
+    except Exception:
+        return y_cand
+
+
+def eq_effort_penalty(sfz_cfg):
+    """Penalize extreme EQ boosts/cuts (> 6 dB) used to mask wrong-instrument timbre."""
+    if not isinstance(sfz_cfg, dict):
+        return 0.0
+    return float(sum(max(0.0, abs(float(sfz_cfg.get(k, 0.0))) - 6.0) for k in ("eq1_db", "eq2_db", "eq3_db")))
+
+
+def _median_attack_ms(y, sr):
+    import librosa
+    onsets = librosa.onset.onset_detect(y=y, sr=sr, units="samples", backtrack=True, delta=0.07)
+    if len(onsets) == 0:
+        return 25.0
+    attacks = []
+    win = int(0.18 * sr)
+    for idx in onsets[:12]:
+        seg = np.abs(y[idx:min(len(y), idx + win)])
+        if len(seg) < int(0.01 * sr):
+            continue
+        env = librosa.feature.rms(y=seg, frame_length=128, hop_length=32)[0]
+        if len(env) < 3 or env.max() <= 1e-8:
+            continue
+        pk_i = int(np.argmax(env))
+        pk_v = float(env[pk_i])
+        i10 = next((i for i, v in enumerate(env[:pk_i + 1]) if v >= 0.1 * pk_v), 0)
+        i90 = next((i for i, v in enumerate(env[:pk_i + 1]) if v >= 0.9 * pk_v), pk_i)
+        attacks.append(max(1.0, (i90 - i10) * 32.0 / sr * 1000.0))
+    return float(np.median(attacks)) if attacks else 25.0
+
+
+def _lag_tolerant_env_corr(y_ref, y_cand, sr=22050, max_lag_ms=150.0):
+    import librosa
+    hop = 256
+    env_r = librosa.feature.rms(y=y_ref, frame_length=1024, hop_length=hop)[0]
+    env_c = librosa.feature.rms(y=y_cand, frame_length=1024, hop_length=hop)[0]
+    m = min(len(env_r), len(env_c))
+    if m < 8 or np.std(env_r[:m]) < 1e-9 or np.std(env_c[:m]) < 1e-9:
+        return 0.0
+    env_r, env_c = env_r[:m], env_c[:m]
+    max_lag = max(1, int(round((max_lag_ms / 1000.0) * sr / hop)))
+    best = -1.0
+    for lag in range(-max_lag, max_lag + 1):
+        if lag < 0:
+            a, b = env_r[-lag:], env_c[:m + lag]
+        elif lag > 0:
+            a, b = env_r[:m - lag], env_c[lag:]
+        else:
+            a, b = env_r, env_c
+        if len(a) >= 8 and np.std(a) > 1e-9 and np.std(b) > 1e-9:
+            c = float(np.corrcoef(a, b)[0, 1])
+            if c > best:
+                best = c
+    return float(np.clip(best, -1.0, 1.0))
+
+
+def evaluate_pair(ref_wav, cand_wav, sr=22050, aligned_phrase=True, apply_eval_reverb=True, use_clap=False):
+    """Compute timbre- and transient-aware local perceptual metrics between ref and cand."""
     import librosa
     import soundfile as sf
 
@@ -80,9 +166,17 @@ def evaluate_pair(ref_wav, cand_wav, sr=22050):
     clipping = cand_peak >= 0.99
 
     y_ref = _normalize_rms(_load_active_slice(ref_wav, sr=sr, max_sec=5.0))
-    y_cand = _normalize_rms(_load_active_slice(cand_wav, sr=sr, max_sec=5.0))
+    if aligned_phrase:
+        y_cand = _normalize_rms(_load_cand_aligned(cand_wav, len(y_ref), sr=sr))
+    else:
+        y_cand = _normalize_rms(_load_active_slice(cand_wav, sr=sr, max_sec=5.0))
     n = min(len(y_ref), len(y_cand))
     y_ref, y_cand = y_ref[:n], y_cand[:n]
+
+    if apply_eval_reverb:
+        y_cand_eval = _apply_neutral_eval_reverb(y_cand, y_ref, sr=sr)
+    else:
+        y_cand_eval = y_cand
 
     # 1. Multi-resolution STFT log-magnitude L1 & spectral convergence
     mr_l1, mr_sc = [], []
@@ -91,8 +185,7 @@ def evaluate_pair(ref_wav, cand_wav, sr=22050):
             continue
         hop = n_fft // 4
         Sr = np.abs(librosa.stft(y_ref, n_fft=n_fft, hop_length=hop)) + 1e-6
-        Sc = np.abs(librosa.stft(y_cand, n_fft=n_fft, hop_length=hop)) + 1e-6
-        # Compare sorted/averaged temporal distributions to avoid phase/timing misalignment penalty
+        Sc = np.abs(librosa.stft(y_cand_eval, n_fft=n_fft, hop_length=hop)) + 1e-6
         mr_l1.append(float(np.mean(np.abs(np.log(Sc.mean(axis=1)) - np.log(Sr.mean(axis=1))))))
         mr_sc.append(float(np.linalg.norm(Sc.mean(axis=1) - Sr.mean(axis=1)) / (np.linalg.norm(Sr.mean(axis=1)) + 1e-8)))
 
@@ -102,32 +195,65 @@ def evaluate_pair(ref_wav, cand_wav, sr=22050):
     # 2. Octave-band LTAS delta
     bands = tc.OCTAVE_BANDS_HZ
     ltas_r = _octave_band_ltas(y_ref, sr, bands)
-    ltas_c = _octave_band_ltas(y_cand, sr, bands)
+    ltas_c = _octave_band_ltas(y_cand_eval, sr, bands)
     band_delta = ltas_c - ltas_r
     ltas_mae_db = float(np.mean(np.abs(band_delta)))
 
     # 3. Centroid ratio & spectral tilt delta
     c_ref = float(librosa.feature.spectral_centroid(y=y_ref, sr=sr).mean()) + 1e-6
-    c_cand = float(librosa.feature.spectral_centroid(y=y_cand, sr=sr).mean()) + 1e-6
+    c_cand = float(librosa.feature.spectral_centroid(y=y_cand_eval, sr=sr).mean()) + 1e-6
     centroid_ratio = c_cand / c_ref
     tilt_delta = _spectral_tilt(bands, ltas_c) - _spectral_tilt(bands, ltas_r)
 
-    # 4. RMS envelope attack/decay distribution correlation
-    env_r = np.sort(librosa.feature.rms(y=y_ref, frame_length=1024, hop_length=256)[0])
-    env_c = np.sort(librosa.feature.rms(y=y_cand, frame_length=1024, hop_length=256)[0])
-    m = min(len(env_r), len(env_c))
-    if m > 4 and np.std(env_r[:m]) > 1e-9 and np.std(env_c[:m]) > 1e-9:
-        env_corr = float(np.corrcoef(env_r[:m], env_c[:m])[0, 1])
-    else:
-        env_corr = 0.0
+    # 4. Timbre fine structure: MFCC 1..19 L2/cosine distance
+    mfcc_r = librosa.feature.mfcc(y=y_ref, sr=sr, n_mfcc=20)[1:].mean(axis=1)
+    mfcc_c = librosa.feature.mfcc(y=y_cand_eval, sr=sr, n_mfcc=20)[1:].mean(axis=1)
+    mfcc_cos = float(np.dot(mfcc_r, mfcc_c) / ((np.linalg.norm(mfcc_r) * np.linalg.norm(mfcc_c)) + 1e-8))
+    mfcc_dist = float(1.0 - np.clip(mfcc_cos, -1.0, 1.0))
 
-    # Composite local_score (0..100, higher = closer)
+    # 5. Articulation: onset attack-time delta (ms) & HPSS HPR delta
+    atk_r = _median_attack_ms(y_ref, sr)
+    atk_c = _median_attack_ms(y_cand_eval, sr)
+    attack_delta_ms = abs(atk_c - atk_r)
+
+    yh_r, _ = librosa.effects.hpss(y_ref)
+    yh_c, _ = librosa.effects.hpss(y_cand_eval)
+    hpr_r = float(np.sum(yh_r ** 2) / (np.sum(y_ref ** 2) + 1e-12))
+    hpr_c = float(np.sum(yh_c ** 2) / (np.sum(y_cand_eval ** 2) + 1e-12))
+    hpr_delta = abs(hpr_c - hpr_r)
+
+    # 6. Lag-tolerant unsorted RMS envelope correlation (with sorted fallback for legato stems)
+    lag_corr = _lag_tolerant_env_corr(y_ref, y_cand_eval, sr=sr, max_lag_ms=150.0)
+    s_env_r = np.sort(librosa.feature.rms(y=y_ref, frame_length=1024, hop_length=256)[0])
+    s_env_c = np.sort(librosa.feature.rms(y=y_cand_eval, frame_length=1024, hop_length=256)[0])
+    m_s = min(len(s_env_r), len(s_env_c))
+    if m_s > 4 and np.std(s_env_r[:m_s]) > 1e-9 and np.std(s_env_c[:m_s]) > 1e-9:
+        sorted_corr = float(np.corrcoef(s_env_r[:m_s], s_env_c[:m_s])[0, 1])
+    else:
+        sorted_corr = 0.0
+    env_corr = float(np.clip(max(lag_corr, 0.7 * sorted_corr), 0.0, 1.0))
+
+    # 7. Optional audio-native CLAP cosine similarity
+    clap_sim = None
+    if use_clap:
+        try:
+            import clap_scorer as cs
+            clap_sim = cs.clap_audio_similarity(y_ref, y_cand_eval, sr=sr)
+        except Exception:
+            clap_sim = None
+
+    # Composite timbre-aware local_score (0..100: 50 spectral balance + 50 timbre/articulation)
     score = 100.0
-    score -= min(35.0, ltas_mae_db * 4.0)
-    score -= min(25.0, mr_stft_l1 * 12.0)
-    score -= min(15.0, abs(np.log2(max(centroid_ratio, 0.1))) * 15.0)
-    score -= min(10.0, abs(tilt_delta) * 2.0)
-    score -= min(15.0, max(0.0, 1.0 - env_corr) * 15.0)
+    score -= min(22.0, ltas_mae_db * 3.0)
+    score -= min(16.0, mr_stft_l1 * 9.0)
+    score -= min(8.0, abs(np.log2(max(centroid_ratio, 0.1))) * 10.0)
+    score -= min(4.0, abs(tilt_delta) * 1.0)
+    score -= min(20.0, mfcc_dist * 28.0)
+    score -= min(10.0, attack_delta_ms / 4.5)
+    score -= min(10.0, hpr_delta * 25.0)
+    score -= min(10.0, max(0.0, 1.0 - env_corr) * 10.0)
+    if clap_sim is not None and clap_sim > 0.5:
+        score = min(100.0, score + (float(clap_sim) - 0.5) * 20.0)
     if clipping:
         score -= 20.0
     score = float(np.clip(score, 0.0, 100.0))
@@ -142,7 +268,11 @@ def evaluate_pair(ref_wav, cand_wav, sr=22050):
         "centroid_cand_hz": round(c_cand, 1),
         "centroid_ratio": round(centroid_ratio, 3),
         "tilt_delta_db_per_oct": round(tilt_delta, 2),
+        "mfcc_dist": round(mfcc_dist, 4),
+        "attack_delta_ms": round(attack_delta_ms, 1),
+        "hpr_delta": round(hpr_delta, 4),
         "env_corr": round(env_corr, 3),
+        "clap_sim": clap_sim,
         "peak_dbfs": round(cand_peak_dbfs, 2),
         "clipping": bool(clipping),
     }
@@ -201,10 +331,16 @@ def _ltas_strip(y_ref, y_cand, w, sr=22050, h=48):
 
 
 def render_diagnostic_png(ref_wav, cand_wav, out_png, *,
-                          blind_b_wav=None, randomize_order=False, sr=22050):
+                          blind_b_wav=None, randomize_order=False, sr=22050,
+                          aligned_phrase=True, apply_eval_reverb=True):
     """Render a multi-panel Mel spectrogram + LTAS delta PNG for Qwen Vision."""
     y_ref = _normalize_rms(_load_active_slice(ref_wav, sr=sr, max_sec=4.5))
-    y_a = _normalize_rms(_load_active_slice(cand_wav, sr=sr, max_sec=4.5))
+    if aligned_phrase:
+        y_a = _normalize_rms(_load_cand_aligned(cand_wav, len(y_ref), sr=sr))
+    else:
+        y_a = _normalize_rms(_load_active_slice(cand_wav, sr=sr, max_sec=4.5))
+    if apply_eval_reverb:
+        y_a = _apply_neutral_eval_reverb(y_a, y_ref, sr=sr)
 
     p_ref = _mel_panel(y_ref, sr=sr)
 
@@ -217,7 +353,12 @@ def render_diagnostic_png(ref_wav, cand_wav, out_png, *,
         _write_png_rgb(combo, out_png)
         return {"png_path": os.path.abspath(out_png), "mode": "absolute", "mapping": None}
 
-    y_b = _normalize_rms(_load_active_slice(blind_b_wav, sr=sr, max_sec=4.5))
+    if aligned_phrase:
+        y_b = _normalize_rms(_load_cand_aligned(blind_b_wav, len(y_ref), sr=sr))
+    else:
+        y_b = _normalize_rms(_load_active_slice(blind_b_wav, sr=sr, max_sec=4.5))
+    if apply_eval_reverb:
+        y_b = _apply_neutral_eval_reverb(y_b, y_ref, sr=sr)
     items = [("cand_1", y_a), ("cand_2", y_b)]
     if randomize_order and random.random() < 0.5:
         items = [items[1], items[0]]

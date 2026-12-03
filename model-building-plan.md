@@ -118,4 +118,21 @@ Once Stage 1 produces a strong offline Student Model:
 
 - **API Key Hygiene:** Store the Command Code API key in an environment variable (`COMMANDCODE_API_KEY`), never committed to code or config files. Rotate any key previously pasted in chat.
 - **No Unbounded Loops:** Both Teacher and Student operate strictly within schema-validated JSON bounds and a 3–4 iteration cap, falling back cleanly to verified presets when needed.
+
+---
+
+## 6. Current Progress & Empirical Results (`deep_v5`)
+
+### Completed Milestones (Stage 1: Phase 1.0 – Phase 1.3)
+- **Phase 1.0–1.1 (1:1 Renderer, Cleaner & 8-Seed SFZ Library):** `sfizz_render.exe` 1:1 rendering, cross-stem bleed cleaning, 12-parameter bounded SFZ schema (`voice_config_schema.py`), polyphonic CQT transcription for chordal stems, and 8 registered CC0 seeds (`piano`, `electric_piano`, `acoustic_guitar`, `bass`, `violin`, `strings_ensemble`, `flute`, `saxophone`).
+- **Phase 1.2 (Domain-Randomized Synthetic Pretraining):** Generated `1,120` domain-randomized samples (`140 × 8` seeds with `pedalboard.Reverb` + `Compressor`, polyphonic chords, and 10-song bleed pool). Pretrained `student_phase12.pt` achieved **`98.21%`** synthetic validation seed accuracy and **`65.1%`** zero-shot real seed accuracy on audited stems (up from `33.3%`).
+- **Phase 1.3 (`deep_v5` Offline CLAP + Local DSP + Decoupled Distillation):**
+  - Added offline `laion/clap-htsat-unfused` scoring (`scripts/clap_scorer.py`, cached under `workspace/cache/huggingface/`).
+  - Created an audited 58-stem manifest (`verified_stem_seeds.json`) excluding 8 Demucs-bleed stems from training.
+  - Upgraded `perceptual_eval.py` (MFCC 1..19, attack-time, HPSS HPR, lag-tolerant RMS, eval-only neutral reverb) and added 2-stage local DSP optimization in `teacher_loop.py` before LLM calls.
+  - Collected **50 clean non-bleed trajectories** (`deep_v5`): **`36.0%`** convergence rate (vs. `1.7%` in `deep_v4`), **`0`** wrong-seed switches, and **`1,278,336`** tokens (~25.6k/stem, **3.7x** fewer tokens than `deep_v4`).
+  - Distilled into `student_phase13.pt` with song-level 85/15 validation split, quality gating (`match >= 5.5`, `local >= 55`), and verified-only `seed_head` supervision (`post_real_val_param_mae_norm = 0.2356`, `final_acceptance.py` PASS).
+
+### Next Up
+- **Stage 2:** Live Yamaha ELB-02 auditioning and human-in-the-loop DPO fine-tuning (plus optional CLAP audio-to-audio fallback in `infer_student.py` for rare `other` stems).
 - **VRAM & Disk Budget:** Freezing MERT/CLAP keeps GPU memory well under the 8 GB RTX 5070 ceiling during training, while 24-bit FLAC archival keeps per-song disk usage under the existing 1.2 GB budget.

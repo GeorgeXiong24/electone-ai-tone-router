@@ -25,13 +25,16 @@ SEED_REGISTER = {
     "acoustic_guitar": (40, 67, "left", 0.50),
     "bass": (28, 48, "pedal", 0.75),
     "violin": (57, 81, "right", 0.85),
+    "strings_ensemble": (52, 84, "right", 0.90),
     "flute": (60, 84, "right", 0.85),
     "saxophone": (52, 74, "right", 0.80),
 }
 
+_CHORDAL_SEEDS = {"piano", "electric_piano", "acoustic_guitar", "strings_ensemble"}
 
-def _random_phrase(rng, lo_midi, hi_midi, note_dur):
-    """Generate a ~3.2 s randomized musical phrase inside [lo_midi, hi_midi]."""
+
+def _random_phrase(rng, lo_midi, hi_midi, note_dur, polyphonic=False):
+    """Generate a ~3.2 s randomized musical phrase (mono or chordal) inside [lo_midi, hi_midi]."""
     events = []
     t = 0.0
     step = max(0.32, note_dur * 0.85)
@@ -39,6 +42,14 @@ def _random_phrase(rng, lo_midi, hi_midi, note_dur):
         m = int(rng.integers(lo_midi, hi_midi + 1))
         vel = float(rng.uniform(0.65, 0.98))
         events.append((t, note_dur, m, vel))
+        if polyphonic:
+            intervals = [3, 4, 5, 7, 12]
+            n_extra = int(rng.integers(1, 3))
+            chosen = rng.choice(intervals, size=n_extra, replace=False)
+            for iv in chosen:
+                m2 = m + int(iv)
+                if lo_midi <= m2 <= hi_midi:
+                    events.append((t, note_dur, m2, float(vel * rng.uniform(0.75, 0.95))))
         t += step
     return events
 
@@ -64,21 +75,36 @@ def _random_sfz_cfg(rng, seed_name, seed_info):
     return sfz_cfg
 
 
-def _load_bleed_pool():
+def _load_bleed_pool(max_songs=10):
     import librosa
     pool = []
-    stem_dir = os.path.join(_cache_env.WORKSPACE, "stems", "韦礼安 - 女孩")
-    for name in ("drums", "vocals"):
-        for ext in (".flac", ".wav"):
-            p = os.path.join(stem_dir, f"{name}{ext}")
-            if os.path.isfile(p):
-                y, _ = librosa.load(p, sr=22050, mono=True, duration=60.0)
-                pool.append(y.astype(np.float64))
-                break
+    stems_root = os.path.join(_cache_env.WORKSPACE, "stems")
+    if not os.path.isdir(stems_root):
+        return pool
+    songs = sorted(s for s in os.listdir(stems_root) if os.path.isdir(os.path.join(stems_root, s)) and not s.startswith("."))
+    # Prioritize diverse songs including 韦礼安 - 女孩
+    chosen = []
+    if "韦礼安 - 女孩" in songs:
+        chosen.append("韦礼安 - 女孩")
+    for s in songs:
+        if s not in chosen:
+            chosen.append(s)
+        if len(chosen) >= max_songs:
+            break
+    for song in chosen:
+        stem_dir = os.path.join(stems_root, song)
+        for name in ("drums", "vocals"):
+            for ext in (".flac", ".wav"):
+                p = os.path.join(stem_dir, f"{name}{ext}")
+                if os.path.isfile(p):
+                    y, _ = librosa.load(p, sr=22050, mono=True, duration=30.0)
+                    if len(y) > 4096 and float(np.sqrt(np.mean(y ** 2))) > 0.005:
+                        pool.append(y.astype(np.float64))
+                    break
     return pool
 
 
-def main(n_per_seed=80, max_workers=6):
+def main(n_per_seed=140, max_workers=6):
     import librosa
     t0 = time.perf_counter()
     os.makedirs(DATASET_DIR, exist_ok=True)
@@ -101,7 +127,8 @@ def main(n_per_seed=80, max_workers=6):
         seed_info = registry[seed_name]
         lo_m, hi_m, kb_role, note_dur = SEED_REGISTER[seed_name]
         sfz_cfg = _random_sfz_cfg(rng, seed_name, seed_info)
-        events = _random_phrase(rng, lo_m, hi_m, note_dur)
+        poly = (seed_name in _CHORDAL_SEEDS) and (rng.random() < 0.50)
+        events = _random_phrase(rng, lo_m, hi_m, note_dur, polyphonic=poly)
 
         tag = f"{seed_name}_{k:03d}"
         sfz_path = os.path.join(TMP_DIR, f"{tag}.sfz")
@@ -113,6 +140,28 @@ def main(n_per_seed=80, max_workers=6):
             )
             nr.render_sfz(sfz_path, events, wav_path, sr=22050)
             y, _ = librosa.load(wav_path, sr=22050, mono=True)
+            y = y.astype(np.float32)
+
+            # Domain randomization: Reverb (70%) + Compressor (50%)
+            try:
+                from pedalboard import Reverb, Compressor
+                if rng.random() < 0.70:
+                    rev = Reverb(
+                        room_size=float(rng.uniform(0.15, 0.65)),
+                        damping=float(rng.uniform(0.30, 0.80)),
+                        wet_level=float(rng.uniform(0.05, 0.28)),
+                        dry_level=1.0,
+                    )
+                    y = rev(y, 22050)
+                if rng.random() < 0.50:
+                    comp = Compressor(
+                        threshold_db=float(rng.uniform(-24.0, -10.0)),
+                        ratio=float(rng.uniform(1.5, 4.0)),
+                    )
+                    y = comp(y, 22050)
+            except Exception:
+                pass
+
             y = y.astype(np.float64)
             rms_sig = float(np.sqrt(np.mean(y ** 2))) + 1e-12
 

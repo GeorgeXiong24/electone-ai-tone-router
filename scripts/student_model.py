@@ -15,6 +15,7 @@ SEED_VOCAB = [
     "acoustic_guitar",
     "bass",
     "violin",
+    "strings_ensemble",
     "flute",
     "saxophone",
 ]
@@ -53,26 +54,26 @@ def allowed_seeds_for_stem(stem):
     if stem == "bass":
         return ["bass"]
     if stem == "guitar":
-        return ["acoustic_guitar", "electric_piano", "piano"]
+        return ["acoustic_guitar"]
     if stem == "piano":
         return ["piano", "electric_piano"]
-    return list(SEED_VOCAB)
+    return [s for s in SEED_VOCAB if s != "bass"]
 
 
 def _effective_bounds(param_name, seed_name):
     lo, hi = vcs.PARAM_BOUNDS["sfz"][param_name]
     if param_name == "cutoff_hz":
-        if seed_name in ("violin", "flute"):
-            lo = max(lo, 6500.0)
+        if seed_name in ("violin", "strings_ensemble", "flute"):
+            lo = max(lo, 4500.0)
         elif seed_name in ("piano", "electric_piano", "acoustic_guitar", "saxophone"):
             lo = max(lo, 3000.0)
         else:
             lo = max(lo, 1500.0)
     elif param_name in ("eq1_db", "eq2_db", "eq3_db"):
         lo, hi = -9.0, 9.0
-        if seed_name in ("violin", "flute"):
+        if seed_name in ("violin", "strings_ensemble", "flute"):
             if param_name == "eq3_db":
-                lo = -3.0
+                lo = -6.0
             elif param_name == "eq1_db":
                 hi = 3.0
     return float(lo), float(hi)
