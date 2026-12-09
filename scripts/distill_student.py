@@ -74,15 +74,17 @@ def load_real_trajectories(feat_mean, feat_std, traj_dirs, manifest_path=DEFAULT
             if not cleaned_wav or not os.path.isfile(cleaned_wav):
                 continue
 
-            # Quality gate: exclude failed / low-scoring trajectories
-            best_ms = float(d.get("best_match_score", 0.0))
-            best_ls = float(d.get("best_local_score", 0.0))
-            if best_ms < 5.5 or best_ls < 55.0:
-                skipped_low_q += 1
-                continue
-
+            # Quality gate: include if (match >= 5.5 & local >= 55) OR (verified seed & CLAP >= 0.65)
             m_entry = manifest.get(f"{d.get('song', '')}|{d.get('stem', '')}", {})
             if m_entry.get("status") == "bleed_exclude":
+                skipped_low_q += 1
+                continue
+            is_verified = (m_entry.get("status") == "verified" and m_entry.get("seed") == seed_name)
+            best_ms = float(d.get("best_match_score", 0.0))
+            best_ls = float(d.get("best_local_score", 0.0))
+            best_clap = float(win_entry.get("local_metrics", {}).get("clap_sim") or 0.0)
+            passes_q = (best_ms >= 5.5 and best_ls >= 55.0) or (is_verified and best_clap >= 0.65)
+            if not passes_q:
                 skipped_low_q += 1
                 continue
 

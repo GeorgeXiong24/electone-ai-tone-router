@@ -201,29 +201,43 @@ def qwen_critique_blind_ab(png_path, metrics_a, metrics_b):
 
 
 def _analytical_auto_eq(cfg, metrics):
-    """Analytically target parametric EQ (eq1/2/3 freq+gain) to cancel LTAS deltas."""
+    """Analytically target parametric EQ (eq1/2/3 freq+gain) to cancel active-band LTAS deltas."""
     import copy
     out = copy.deepcopy(cfg)
     bd = metrics.get("band_delta_db") or {}
+    bw = metrics.get("band_weights") or {}
     if not bd:
         return out
-    low_b = max(("63", "125", "250"), key=lambda b: abs(float(bd.get(b, 0.0))))
-    mid_b = max(("500", "1000", "2000"), key=lambda b: abs(float(bd.get(b, 0.0))))
-    hi_b = max(("4000", "8000"), key=lambda b: abs(float(bd.get(b, 0.0))))
 
-    out["sfz"]["eq1_freq"] = float(low_b)
-    out["sfz"]["eq2_freq"] = float(mid_b)
-    out["sfz"]["eq3_freq"] = float(hi_b)
-    out["sfz"]["eq1_db"] = round(-0.75 * float(bd.get(low_b, 0.0)), 3)
-    out["sfz"]["eq2_db"] = round(-0.75 * float(bd.get(mid_b, 0.0)), 3)
-    out["sfz"]["eq3_db"] = round(-0.75 * float(bd.get(hi_b, 0.0)), 3)
-    d63 = float(bd.get("63", 0.0))
+    def active_band(cands):
+        valid = [b for b in cands if float(bw.get(b, 1.0)) >= 0.25]
+        if not valid:
+            return None
+        return max(valid, key=lambda b: abs(float(bd.get(b, 0.0))))
+
+    low_b = active_band(("63", "125", "250"))
+    mid_b = active_band(("500", "1000", "2000"))
+    hi_b = active_band(("4000", "8000"))
+
+    if low_b is not None:
+        out["sfz"]["eq1_freq"] = float(low_b)
+        out["sfz"]["eq1_db"] = round(-0.75 * float(bd.get(low_b, 0.0)), 3)
+    else:
+        out["sfz"]["eq1_db"] = 0.0
+    if mid_b is not None:
+        out["sfz"]["eq2_freq"] = float(mid_b)
+        out["sfz"]["eq2_db"] = round(-0.75 * float(bd.get(mid_b, 0.0)), 3)
+    if hi_b is not None:
+        out["sfz"]["eq3_freq"] = float(hi_b)
+        out["sfz"]["eq3_db"] = round(-0.75 * float(bd.get(hi_b, 0.0)), 3)
+
+    d63 = float(bd.get("63", 0.0)) if float(bw.get("63", 1.0)) >= 0.25 else 0.0
     if d63 > 8.0:
         out["sfz"]["hpf_hz"] = round(min(320.0, 65.0 + 7.0 * d63), 1)
     elif d63 < -6.0:
         out["sfz"]["hpf_hz"] = 25.0
-    if float(bd.get("4000", 0.0)) > 6.0 and float(bd.get("8000", 0.0)) > 6.0:
-        out["sfz"]["cutoff_hz"] = max(1500.0, float(out["sfz"]["cutoff_hz"]) * 0.72)
+    if float(bd.get("4000", 0.0)) > 6.0 and float(bd.get("8000", 0.0)) > 6.0 and float(bw.get("4000", 1.0)) >= 0.25:
+        out["sfz"]["cutoff_hz"] = max(1400.0, float(out["sfz"]["cutoff_hz"]) * 0.72)
     clean_cfg, _ = vcs.validate_and_clamp(out)
     return clean_cfg
 
@@ -253,7 +267,10 @@ def _select_seed_pre_eq(song, keyboard, stem, cleaned_wav, target_midi, run_root
             song, keyboard, stem, cfg0, tdir0,
             cached_clean_wav=cleaned_wav, cached_target_midi=target_midi, cached_events=cached_events,
         )
-        m0 = pe.evaluate_pair(cleaned_wav, b0["audition_wav"], aligned_phrase=True, apply_eval_reverb=True, use_clap=True)
+        m0 = pe.evaluate_pair(
+            cleaned_wav, b0["audition_wav"],
+            aligned_phrase=True, apply_eval_reverb=True, use_clap=True, seed_instrument=cand_seed,
+        )
         clap_s = float(m0["clap_sim"]) if m0.get("clap_sim") is not None else 0.0
         mfcc_norm = min(1.0, float(m0.get("mfcc_dist", 0.5)) / 0.5)
         stu_p = float((student_probs or {}).get(cand_seed, 1.0 / max(1, len(allowed_seeds))))
@@ -279,7 +296,10 @@ def _local_dsp_optimize(song, keyboard, stem, init_cfg, cleaned_wav, target_midi
             song, keyboard, stem, cfg, os.path.join(opt_dir, tag),
             cached_clean_wav=cleaned_wav, cached_target_midi=target_midi, cached_events=cached_events,
         )
-        m = pe.evaluate_pair(cleaned_wav, b["audition_wav"], aligned_phrase=True, apply_eval_reverb=True, use_clap=False)
+        m = pe.evaluate_pair(
+            cleaned_wav, b["audition_wav"],
+            aligned_phrase=True, apply_eval_reverb=True, use_clap=False, seed_instrument=seed_name,
+        )
         obj = float(m["local_score"]) - 0.15 * pe.eq_effort_penalty(b["config"]["sfz"])
         return b["config"], m, obj
 
@@ -522,15 +542,16 @@ def run_teacher_loop(song, keyboard, stem, max_iters=3, apply=False,
             locked_target_midi = build.get("target_midi")
             if locked_events is None:
                 locked_events = build.get("events")
+        cur_seed = build["config"].get("seed_instrument")
         metrics = pe.evaluate_pair(
             build["cleaned_wav"], build["audition_wav"],
-            aligned_phrase=True, apply_eval_reverb=True, use_clap=True,
+            aligned_phrase=True, apply_eval_reverb=True, use_clap=True, seed_instrument=cur_seed,
         )
 
         png_abs_path = os.path.join(iter_dir, "diag_abs.png")
         png_abs_info = pe.render_diagnostic_png(
             build["cleaned_wav"], build["audition_wav"], png_abs_path,
-            aligned_phrase=True, apply_eval_reverb=True,
+            aligned_phrase=True, apply_eval_reverb=True, seed_instrument=cur_seed,
         )
         print(f"[iter {it}] calling Qwen3.8-Omni-Flash (absolute) ...", flush=True)
         qwen_abs = qwen_critique_absolute(png_abs_path, metrics, build["config"])

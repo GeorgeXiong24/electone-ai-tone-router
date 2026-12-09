@@ -41,7 +41,25 @@ def _normalize_rms(y, target_rms=0.1):
     return y * (target_rms / rms)
 
 
-def _octave_band_ltas(y, sr, bands=None):
+_SEED_BAND_WEIGHTS = {
+    "flute": np.array([0.0, 0.1, 0.7, 1.0, 1.0, 1.0, 1.0, 0.8], dtype=np.float64),
+    "violin": np.array([0.0, 0.2, 0.9, 1.0, 1.0, 1.0, 1.0, 0.9], dtype=np.float64),
+    "bass": np.array([1.0, 1.0, 1.0, 1.0, 0.8, 0.5, 0.3, 0.1], dtype=np.float64),
+}
+
+
+def _eval_hpf(y, sr, cutoff_hz=120.0):
+    """Apply light evaluation-only HPF to strip Demucs low-end bleed on high-register stems."""
+    try:
+        from scipy.signal import butter, sosfilt
+        nyq = 0.5 * sr
+        sos = butter(2, min(0.95, cutoff_hz / nyq), btype="high", output="sos")
+        return sosfilt(sos, y)
+    except Exception:
+        return y
+
+
+def _octave_band_ltas_raw(y, sr, bands=None):
     if bands is None:
         bands = tc.OCTAVE_BANDS_HZ
     S = np.abs(np.fft.rfft(y * np.hanning(len(y))))
@@ -55,17 +73,51 @@ def _octave_band_ltas(y, sr, bands=None):
             vals.append(10.0 * np.log10(p))
         else:
             vals.append(-120.0)
-    vals = np.array(vals, dtype=np.float64)
+    return np.array(vals, dtype=np.float64)
+
+
+def _active_band_weights(raw_r, raw_c, seed_instrument=None):
+    w = _SEED_BAND_WEIGHTS.get(seed_instrument, np.ones(len(raw_r), dtype=np.float64)).copy()
+    if len(w) != len(raw_r):
+        w = np.ones(len(raw_r), dtype=np.float64)
+    pk_r, pk_c = float(np.max(raw_r)), float(np.max(raw_c))
+    # Ignore bands > 35 dB below peak in BOTH ref and cand (empty frequency floor)
+    both_empty = ((pk_r - raw_r) > 35.0) & ((pk_c - raw_c) > 35.0)
+    w[both_empty] = 0.0
+    if float(np.sum(w)) < 1e-6:
+        w = np.ones(len(raw_r), dtype=np.float64)
+    return w
+
+
+def _weighted_ltas_delta(y_ref, y_cand, sr, bands=None, seed_instrument=None):
+    raw_r = _octave_band_ltas_raw(y_ref, sr, bands)
+    raw_c = _octave_band_ltas_raw(y_cand, sr, bands)
+    w = _active_band_weights(raw_r, raw_c, seed_instrument=seed_instrument)
+    w_sum = float(np.sum(w)) + 1e-12
+    # Mean-center strictly over weighted active bands so empty 63-125Hz bands never skew active mids
+    ltas_r = raw_r - float(np.sum(w * raw_r) / w_sum)
+    ltas_c = raw_c - float(np.sum(w * raw_c) / w_sum)
+    band_delta = ltas_c - ltas_r
+    ltas_mae_db = float(np.sum(w * np.abs(band_delta)) / w_sum)
+    return ltas_r, ltas_c, band_delta, ltas_mae_db, w
+
+
+def _octave_band_ltas(y, sr, bands=None):
+    vals = _octave_band_ltas_raw(y, sr, bands)
     vals -= np.mean(vals)  # relative spectral shape
     return vals
 
 
-def _spectral_tilt(bands, ltas_db):
+def _spectral_tilt(bands, ltas_db, weights=None):
     x = np.log2(np.asarray(bands, dtype=np.float64))
-    x = x - x.mean()
-    y = ltas_db - ltas_db.mean()
-    denom = float(np.sum(x ** 2)) + 1e-12
-    return float(np.sum(x * y) / denom)
+    w = np.ones_like(x) if weights is None else np.asarray(weights, dtype=np.float64)
+    w_sum = float(np.sum(w)) + 1e-12
+    x_bar = float(np.sum(w * x) / w_sum)
+    y_bar = float(np.sum(w * ltas_db) / w_sum)
+    dx = x - x_bar
+    dy = ltas_db - y_bar
+    denom = float(np.sum(w * (dx ** 2))) + 1e-12
+    return float(np.sum(w * dx * dy) / denom)
 
 
 def _load_cand_aligned(path, target_len, sr=22050):
@@ -154,7 +206,8 @@ def _lag_tolerant_env_corr(y_ref, y_cand, sr=22050, max_lag_ms=150.0):
     return float(np.clip(best, -1.0, 1.0))
 
 
-def evaluate_pair(ref_wav, cand_wav, sr=22050, aligned_phrase=True, apply_eval_reverb=True, use_clap=False):
+def evaluate_pair(ref_wav, cand_wav, sr=22050, aligned_phrase=True, apply_eval_reverb=True,
+                  use_clap=False, seed_instrument=None):
     """Compute timbre- and transient-aware local perceptual metrics between ref and cand."""
     import librosa
     import soundfile as sf
@@ -165,7 +218,10 @@ def evaluate_pair(ref_wav, cand_wav, sr=22050, aligned_phrase=True, apply_eval_r
     cand_peak_dbfs = 20.0 * float(np.log10(cand_peak))
     clipping = cand_peak >= 0.99
 
-    y_ref = _normalize_rms(_load_active_slice(ref_wav, sr=sr, max_sec=5.0))
+    y_ref = _load_active_slice(ref_wav, sr=sr, max_sec=5.0)
+    if seed_instrument in ("flute", "violin"):
+        y_ref = _eval_hpf(y_ref, sr, cutoff_hz=120.0)
+    y_ref = _normalize_rms(y_ref)
     if aligned_phrase:
         y_cand = _normalize_rms(_load_cand_aligned(cand_wav, len(y_ref), sr=sr))
     else:
@@ -192,18 +248,17 @@ def evaluate_pair(ref_wav, cand_wav, sr=22050, aligned_phrase=True, apply_eval_r
     mr_stft_l1 = float(np.mean(mr_l1)) if mr_l1 else 2.0
     mr_stft_sc = float(np.mean(mr_sc)) if mr_sc else 1.0
 
-    # 2. Octave-band LTAS delta
+    # 2. Active-band weighted octave-band LTAS delta
     bands = tc.OCTAVE_BANDS_HZ
-    ltas_r = _octave_band_ltas(y_ref, sr, bands)
-    ltas_c = _octave_band_ltas(y_cand_eval, sr, bands)
-    band_delta = ltas_c - ltas_r
-    ltas_mae_db = float(np.mean(np.abs(band_delta)))
+    ltas_r, ltas_c, band_delta, ltas_mae_db, band_w = _weighted_ltas_delta(
+        y_ref, y_cand_eval, sr, bands, seed_instrument=seed_instrument
+    )
 
     # 3. Centroid ratio & spectral tilt delta
     c_ref = float(librosa.feature.spectral_centroid(y=y_ref, sr=sr).mean()) + 1e-6
     c_cand = float(librosa.feature.spectral_centroid(y=y_cand_eval, sr=sr).mean()) + 1e-6
     centroid_ratio = c_cand / c_ref
-    tilt_delta = _spectral_tilt(bands, ltas_c) - _spectral_tilt(bands, ltas_r)
+    tilt_delta = _spectral_tilt(bands, ltas_c, band_w) - _spectral_tilt(bands, ltas_r, band_w)
 
     # 4. Timbre fine structure: MFCC 1..19 L2/cosine distance
     mfcc_r = librosa.feature.mfcc(y=y_ref, sr=sr, n_mfcc=20)[1:].mean(axis=1)
@@ -262,6 +317,7 @@ def evaluate_pair(ref_wav, cand_wav, sr=22050, aligned_phrase=True, apply_eval_r
         "local_score": round(score, 2),
         "ltas_mae_db": round(ltas_mae_db, 2),
         "band_delta_db": {str(int(b)): round(float(d), 2) for b, d in zip(bands, band_delta)},
+        "band_weights": {str(int(b)): round(float(bw), 2) for b, bw in zip(bands, band_w)},
         "mr_stft_l1": round(mr_stft_l1, 3),
         "mr_stft_sc": round(mr_stft_sc, 3),
         "centroid_ref_hz": round(c_ref, 1),
@@ -311,15 +367,17 @@ def _mel_panel(y, sr=22050):
     return rgb
 
 
-def _ltas_strip(y_ref, y_cand, w, sr=22050, h=48):
-    """Bottom diagnostic strip: octave-band LTAS delta bars + RMS trace."""
+def _ltas_strip(y_ref, y_cand, w, sr=22050, h=48, seed_instrument=None):
+    """Bottom diagnostic strip: active-band weighted octave-band LTAS delta bars."""
     strip = np.full((h, w, 3), 24, dtype=np.uint8)
     bands = tc.OCTAVE_BANDS_HZ
-    delta = _octave_band_ltas(y_cand, sr, bands) - _octave_band_ltas(y_ref, sr, bands)
+    _, _, delta, _, bw = _weighted_ltas_delta(y_ref, y_cand, sr, bands, seed_instrument=seed_instrument)
     mid_y = h // 2
     strip[mid_y, :, :] = 90
     bar_w = max(8, w // (len(bands) + 1))
-    for i, d in enumerate(delta):
+    for i, (d, weight) in enumerate(zip(delta, bw)):
+        if weight < 0.2:
+            continue
         x0 = int((i + 0.5) * (w / len(bands))) - bar_w // 3
         x1 = min(w, x0 + (2 * bar_w) // 3)
         px = int(np.clip(abs(d) / 10.0, 0.0, 1.0) * (mid_y - 4))
@@ -332,9 +390,12 @@ def _ltas_strip(y_ref, y_cand, w, sr=22050, h=48):
 
 def render_diagnostic_png(ref_wav, cand_wav, out_png, *,
                           blind_b_wav=None, randomize_order=False, sr=22050,
-                          aligned_phrase=True, apply_eval_reverb=True):
+                          aligned_phrase=True, apply_eval_reverb=True, seed_instrument=None):
     """Render a multi-panel Mel spectrogram + LTAS delta PNG for Qwen Vision."""
-    y_ref = _normalize_rms(_load_active_slice(ref_wav, sr=sr, max_sec=4.5))
+    y_ref = _load_active_slice(ref_wav, sr=sr, max_sec=4.5)
+    if seed_instrument in ("flute", "violin"):
+        y_ref = _eval_hpf(y_ref, sr, cutoff_hz=120.0)
+    y_ref = _normalize_rms(y_ref)
     if aligned_phrase:
         y_a = _normalize_rms(_load_cand_aligned(cand_wav, len(y_ref), sr=sr))
     else:
@@ -348,7 +409,7 @@ def render_diagnostic_png(ref_wav, cand_wav, out_png, *,
         p_a = _mel_panel(y_a, sr=sr)
         w = min(p_ref.shape[1], p_a.shape[1])
         sep = np.full((6, w, 3), 235, dtype=np.uint8)
-        strip = _ltas_strip(y_ref, y_a, w, sr=sr, h=48)
+        strip = _ltas_strip(y_ref, y_a, w, sr=sr, h=48, seed_instrument=seed_instrument)
         combo = np.vstack([p_ref[:, :w], sep, p_a[:, :w], sep, strip])
         _write_png_rgb(combo, out_png)
         return {"png_path": os.path.abspath(out_png), "mode": "absolute", "mapping": None}

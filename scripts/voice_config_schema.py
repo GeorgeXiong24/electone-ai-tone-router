@@ -41,7 +41,7 @@ PARAM_BOUNDS = {
         "eq2_freq": (350.0, 2500.0),
         "eq2_db": (-10.0, 10.0),
         "eq3_freq": (2500.0, 9000.0),
-        "eq3_db": (-10.0, 10.0),
+        "eq3_db": (-10.0, 12.0),
         "lfo_vibrato_cents": (0.0, 25.0),
         "lfo_vibrato_hz": (3.5, 6.5),
     },
@@ -136,7 +136,9 @@ def validate_and_clamp(cfg):
     if out["engine"] == "seed_sfz":
         if out["seed_instrument"] in ("violin", "strings_ensemble", "flute"):
             min_cut = 4500.0
-        elif out["seed_instrument"] in ("piano", "electric_piano", "acoustic_guitar", "saxophone"):
+        elif out["seed_instrument"] == "electric_piano":
+            min_cut = 1400.0
+        elif out["seed_instrument"] in ("piano", "acoustic_guitar", "saxophone"):
             min_cut = 3000.0
         else:
             min_cut = 1500.0
@@ -145,8 +147,9 @@ def validate_and_clamp(cfg):
             clamped.append("sfz.cutoff_hz (anti-muffle)")
         for eq_k in ("eq1_db", "eq2_db", "eq3_db"):
             v = out["sfz"][eq_k]
-            if v < -9.0 or v > 9.0:
-                out["sfz"][eq_k] = float(np.clip(v, -9.0, 9.0))
+            hi_eq = 12.0 if (out["seed_instrument"] == "electric_piano" and eq_k == "eq3_db") else 9.0
+            if v < -9.0 or v > hi_eq:
+                out["sfz"][eq_k] = float(np.clip(v, -9.0, hi_eq))
                 clamped.append(f"sfz.{eq_k} (seed-bounds)")
         if out["seed_instrument"] in ("violin", "strings_ensemble", "flute"):
             if out["sfz"]["eq3_db"] < -6.0:
@@ -337,7 +340,7 @@ _SEED_MIDI_BOUNDS = {
     "bass": (28, 64),
     "acoustic_guitar": (40, 84),
     "violin": (55, 96),
-    "strings_ensemble": (48, 96),
+    "strings_ensemble": (36, 96),
     "flute": (60, 96),
     "saxophone": (46, 84),
     "piano": (36, 96),

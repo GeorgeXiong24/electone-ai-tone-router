@@ -65,12 +65,15 @@ def _effective_bounds(param_name, seed_name):
     if param_name == "cutoff_hz":
         if seed_name in ("violin", "strings_ensemble", "flute"):
             lo = max(lo, 4500.0)
-        elif seed_name in ("piano", "electric_piano", "acoustic_guitar", "saxophone"):
+        elif seed_name == "electric_piano":
+            lo = max(lo, 1400.0)
+        elif seed_name in ("piano", "acoustic_guitar", "saxophone"):
             lo = max(lo, 3000.0)
         else:
             lo = max(lo, 1500.0)
     elif param_name in ("eq1_db", "eq2_db", "eq3_db"):
-        lo, hi = -9.0, 9.0
+        lo = -9.0
+        hi = 12.0 if (seed_name == "electric_piano" and param_name == "eq3_db") else 9.0
         if seed_name in ("violin", "strings_ensemble", "flute"):
             if param_name == "eq3_db":
                 lo = -6.0

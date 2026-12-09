@@ -51,7 +51,9 @@ def _find_stem(stem_dir, name):
     return None
 
 
-def run_inference(song, ckpt_path=DEFAULT_CKPT, report_prefix="phase12"):
+def run_inference(song, ckpt_path=DEFAULT_CKPT, report_prefix="phase12",
+                  clap_verify_other=True, polish=True):
+    import teacher_loop as tl
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     feat_mean = ckpt["feat_mean"]
     feat_std = ckpt["feat_std"]
@@ -158,17 +160,89 @@ def run_inference(song, ckpt_path=DEFAULT_CKPT, report_prefix="phase12"):
         top3_idx = np.argsort(masked_probs)[::-1][:3]
         top3 = [{"seed": seed_vocab[int(i)], "prob": round(float(masked_probs[int(i)]), 4)} for i in top3_idx]
         pred_seed = top3[0]["seed"]
-        voice_cfg = sm.decode_params(p_vec, pred_seed)
+        routing_note = f"student_model ({pred_seed}, {top3[0]['prob']*100:.1f}%)"
 
+        # Offline CLAP audio-to-audio seed verification on `other` stems (zero API cost)
+        if clap_verify_other and stem == "other" and len(allowed) > 1:
+            try:
+                reg = json.load(open(vcs.SEED_REGISTRY_PATH, encoding="utf-8"))
+                # Evaluate top-3 Student candidates + any high-prior melodic seeds
+                cand_seeds = [x["seed"] for x in top3 if x["seed"] in reg]
+                # Also ensure top CLAP zero-shot or melodic seeds aren't missed if Student is uncertain
+                for extra in ("violin", "flute", "saxophone", "strings_ensemble", "piano", "electric_piano", "acoustic_guitar"):
+                    if extra in allowed and extra in reg and extra not in cand_seeds:
+                        cand_seeds.append(extra)
+                v_dir = os.path.join(out_sub, "_clap_verify")
+                best_s, best_sc, best_clap = pred_seed, -1e9, 0.0
+                for cs_name in cand_seeds:
+                    info = reg[cs_name]
+                    cfg0 = copy.deepcopy(vcs.DEFAULT_CONFIG)
+                    cfg0["engine"] = "seed_sfz"
+                    cfg0["seed_instrument"] = cs_name
+                    cfg0["sfz"]["cutoff_hz"] = info["default_cutoff_hz"]
+                    cfg0["sfz"]["ampeg_attack"] = info["default_attack"]
+                    cfg0["sfz"]["ampeg_release"] = info["default_release"]
+                    cfg0["sfz"]["lfo_vibrato_cents"] = 0.0
+                    b0 = vcs.compile_and_render(
+                        song, kb, stem, cfg0, os.path.join(v_dir, cs_name), cached_clean_wav=cleaned_wav
+                    )
+                    m0 = pe.evaluate_pair(
+                        cleaned_wav, b0["audition_wav"],
+                        aligned_phrase=True, apply_eval_reverb=True, use_clap=True, seed_instrument=cs_name,
+                    )
+                    c_sim = float(m0["clap_sim"]) if m0.get("clap_sim") is not None else 0.0
+                    s_prob = float(masked_probs[seed_vocab.index(cs_name)])
+                    comb = 0.70 * c_sim + 0.30 * s_prob
+                    if not m0["clipping"] and comb > best_sc:
+                        best_sc = comb
+                        best_s = cs_name
+                        best_clap = c_sim
+                pred_seed = best_s
+                routing_note = f"student+clap_verify ({pred_seed}, clap={best_clap:.3f})"
+                shutil.rmtree(v_dir, ignore_errors=True)
+            except Exception:
+                pass
+
+        voice_cfg = sm.decode_params(p_vec, pred_seed)
         build = vcs.compile_and_render(
             song, kb, stem, voice_cfg, out_sub, cached_clean_wav=cleaned_wav
         )
-        eval_m = pe.evaluate_pair(cleaned_wav, build["audition_wav"])
+        eval_m = pe.evaluate_pair(
+            cleaned_wav, build["audition_wav"],
+            aligned_phrase=True, apply_eval_reverb=True, use_clap=True, seed_instrument=pred_seed,
+        )
+
+        # Optional fast 2-pass analytical auto-EQ polish (zero API cost)
+        if polish:
+            best_b, best_m = build, eval_m
+            cur_cfg, cur_m = build["config"], eval_m
+            p_dir = os.path.join(out_sub, "_polish")
+            for p_i in range(2):
+                cand_cfg = tl._analytical_auto_eq(cur_cfg, cur_m)
+                b_p = vcs.compile_and_render(
+                    song, kb, stem, cand_cfg, os.path.join(p_dir, f"p{p_i}"),
+                    cached_clean_wav=cleaned_wav, cached_events=build.get("events"),
+                )
+                m_p = pe.evaluate_pair(
+                    cleaned_wav, b_p["audition_wav"],
+                    aligned_phrase=True, apply_eval_reverb=True, use_clap=True, seed_instrument=pred_seed,
+                )
+                cur_cfg, cur_m = b_p["config"], m_p
+                if not m_p["clipping"] and float(m_p["local_score"]) > float(best_m["local_score"]):
+                    best_b, best_m = b_p, m_p
+            if best_b is not build:
+                # Copy polished SFZ & audition WAV to main out_sub
+                shutil.copy2(best_b["sfz_path"], build["sfz_path"])
+                shutil.copy2(best_b["audition_wav"], build["audition_wav"])
+                build["config"] = best_b["config"]
+                build["render_info"] = best_b["render_info"]
+                eval_m = best_m
+            shutil.rmtree(p_dir, ignore_errors=True)
 
         results.append({
             "stem": stem,
             "keyboard": kb,
-            "routing_reason": f"student_model ({pred_seed}, {top3[0]['prob']*100:.1f}%)",
+            "routing_reason": routing_note,
             "raw_rms_dbfs": rms_db,
             "loud_active_pct": loud_pct,
             "infer_time_ms": infer_ms,
@@ -289,5 +363,11 @@ if __name__ == "__main__":
     ap.add_argument("--song", required=True)
     ap.add_argument("--checkpoint", default=DEFAULT_CKPT)
     ap.add_argument("--report-prefix", default="phase12")
+    ap.add_argument("--no-clap-verify", action="store_true")
+    ap.add_argument("--no-polish", action="store_true")
     args = ap.parse_args()
-    run_inference(args.song, args.checkpoint, report_prefix=args.report_prefix)
+    run_inference(
+        args.song, args.checkpoint, report_prefix=args.report_prefix,
+        clap_verify_other=(not args.no_clap_verify),
+        polish=(not args.no_polish),
+    )
