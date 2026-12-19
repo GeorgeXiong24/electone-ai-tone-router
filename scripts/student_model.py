@@ -120,8 +120,15 @@ def decode_params(vec_01, seed_name):
     return clean_cfg
 
 
+ACOUSTIC_DIM = 84
+CLAP_DIM = 512
+KB_DIM = 3
+LEGACY_IN_DIM = ACOUSTIC_DIM + KB_DIM          # 87
+FUSED_IN_DIM = ACOUSTIC_DIM + CLAP_DIM + KB_DIM  # 599
+
+
 class _ResBlock(nn.Module):
-    def __init__(self, dim=256, dropout=0.15):
+    def __init__(self, dim=256, dropout=0.20):
         super().__init__()
         self.net = nn.Sequential(
             nn.LayerNorm(dim),
@@ -137,26 +144,59 @@ class _ResBlock(nn.Module):
 
 
 class VoiceConfigStudent(nn.Module):
-    """Compact MLP predicting seed_instrument logits + seed-conditioned normalized SFZ parameters."""
+    """Compact MLP predicting seed_instrument logits + seed-conditioned normalized SFZ parameters.
 
-    def __init__(self, in_dim=87, n_seeds=len(SEED_VOCAB), n_params=len(PARAM_NAMES), hidden=384):
+    Supports both legacy 87-dim (84 acoustic + 3 kb_role) and v7 599-dim dual-branch
+    (84 acoustic + 512 CLAP audio embedding + 3 kb_role) inputs.
+    """
+
+    def __init__(self, in_dim=87, n_seeds=len(SEED_VOCAB), n_params=len(PARAM_NAMES),
+                 hidden=384, use_clap=False, dropout=0.20):
         super().__init__()
-        self.stem = nn.Sequential(
-            nn.LayerNorm(in_dim),
-            nn.Linear(in_dim, hidden),
-            nn.GELU(),
-        )
-        self.blocks = nn.Sequential(
-            _ResBlock(hidden, dropout=0.15),
-            _ResBlock(hidden, dropout=0.15),
-            _ResBlock(hidden, dropout=0.15),
-        )
+        self.use_clap = bool(use_clap or in_dim == FUSED_IN_DIM)
+        self.in_dim = FUSED_IN_DIM if self.use_clap else in_dim
+        if self.use_clap:
+            half = hidden // 2
+            self.acoustic_stem = nn.Sequential(
+                nn.LayerNorm(ACOUSTIC_DIM + KB_DIM),
+                nn.Linear(ACOUSTIC_DIM + KB_DIM, half),
+                nn.GELU(),
+                nn.Dropout(dropout),
+            )
+            self.clap_stem = nn.Sequential(
+                nn.LayerNorm(CLAP_DIM),
+                nn.Linear(CLAP_DIM, half),
+                nn.GELU(),
+                nn.Dropout(min(0.35, dropout + 0.05)),
+            )
+            self.blocks = nn.Sequential(
+                _ResBlock(hidden, dropout=dropout),
+                _ResBlock(hidden, dropout=dropout),
+            )
+        else:
+            self.stem = nn.Sequential(
+                nn.LayerNorm(in_dim),
+                nn.Linear(in_dim, hidden),
+                nn.GELU(),
+            )
+            self.blocks = nn.Sequential(
+                _ResBlock(hidden, dropout=0.15),
+                _ResBlock(hidden, dropout=0.15),
+                _ResBlock(hidden, dropout=0.15),
+            )
         self.norm = nn.LayerNorm(hidden)
         self.seed_head = nn.Linear(hidden, n_seeds)
         self.param_head = nn.Linear(hidden + n_seeds, n_params)
 
     def forward(self, x):
-        h = self.norm(self.blocks(self.stem(x)))
+        if self.use_clap:
+            # Layout: [acoustic(84), clap(512), kb_oh(3)]
+            x_ac_kb = torch.cat([x[:, :ACOUSTIC_DIM], x[:, ACOUSTIC_DIM + CLAP_DIM:]], dim=-1)
+            x_clap = x[:, ACOUSTIC_DIM:ACOUSTIC_DIM + CLAP_DIM]
+            h0 = torch.cat([self.acoustic_stem(x_ac_kb), self.clap_stem(x_clap)], dim=-1)
+            h = self.norm(self.blocks(h0))
+        else:
+            h = self.norm(self.blocks(self.stem(x)))
         seed_logits = self.seed_head(h)
         seed_probs = torch.softmax(seed_logits, dim=-1)
         param_pred = torch.sigmoid(self.param_head(torch.cat([h, seed_probs], dim=-1)))

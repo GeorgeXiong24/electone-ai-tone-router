@@ -59,10 +59,14 @@ def run_inference(song, ckpt_path=DEFAULT_CKPT, report_prefix="phase12",
     feat_std = ckpt["feat_std"]
     seed_vocab = ckpt["seed_vocab"]
 
+    use_clap = bool(ckpt.get("use_clap", False))
+    in_dim = int(ckpt.get("in_dim", sm.FUSED_IN_DIM if use_clap else sm.LEGACY_IN_DIM))
+    dropout = float(ckpt.get("dropout", 0.25 if use_clap else 0.15))
+
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = sm.VoiceConfigStudent(
-        in_dim=87, n_seeds=len(seed_vocab), n_params=len(ckpt["param_names"]),
-        hidden=int(ckpt.get("hidden", 384)),
+        in_dim=in_dim, n_seeds=len(seed_vocab), n_params=len(ckpt["param_names"]),
+        hidden=int(ckpt.get("hidden", 384)), use_clap=use_clap, dropout=dropout,
     ).to(device)
     model.load_state_dict(ckpt["model_state"])
     model.eval()
@@ -137,7 +141,14 @@ def run_inference(song, ckpt_path=DEFAULT_CKPT, report_prefix="phase12",
         t_inf0 = time.perf_counter()
         feat = af.extract_features(cleaned_wav, sr=22050)
         x_norm = (feat - feat_mean) / feat_std
-        x_in = np.concatenate([x_norm, sm.KB_TO_OH[kb]]).astype(np.float32)
+        if use_clap:
+            import clap_scorer
+            c_emb = clap_scorer.audio_embedding(cleaned_wav)
+            if c_emb is None:
+                c_emb = np.zeros(sm.CLAP_DIM, dtype=np.float32)
+            x_in = np.concatenate([x_norm, c_emb, sm.KB_TO_OH[kb]]).astype(np.float32)
+        else:
+            x_in = np.concatenate([x_norm, sm.KB_TO_OH[kb]]).astype(np.float32)
         with torch.no_grad():
             xt = torch.from_numpy(x_in).unsqueeze(0).to(device)
             s_log, p_pred = model(xt)

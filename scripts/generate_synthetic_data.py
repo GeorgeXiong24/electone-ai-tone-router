@@ -1,4 +1,5 @@
 """Synthetic ground-truth dataset generator for Phase 1.2 Student pretraining."""
+import argparse
 import concurrent.futures
 import json
 import os
@@ -10,6 +11,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _cache_env  # noqa: E402
 import audio_features as af  # noqa: E402
+import clap_scorer  # noqa: E402
 import native_render as nr  # noqa: E402
 import student_model as sm  # noqa: E402
 import voice_config_schema as vcs  # noqa: E402
@@ -18,6 +20,8 @@ DATASET_DIR = os.path.join(_cache_env.WORKSPACE, "ai_trainer", "datasets")
 TMP_DIR = os.path.join(_cache_env.CACHE_ROOT, "synth_tmp")
 OUT_NPZ = os.path.join(DATASET_DIR, "synthetic_phase12.npz")
 OUT_META = os.path.join(DATASET_DIR, "synthetic_phase12_meta.json")
+OUT_NPZ_V7 = os.path.join(DATASET_DIR, "synthetic_v7.npz")
+OUT_META_V7 = os.path.join(DATASET_DIR, "synthetic_v7_meta.json")
 
 SEED_REGISTER = {
     "piano": (48, 79, "right", 0.55),
@@ -104,9 +108,11 @@ def _load_bleed_pool(max_songs=10):
     return pool
 
 
-def main(n_per_seed=140, max_workers=6):
+def main(n_per_seed=140, max_workers=6, with_clap=False, out_npz=None, out_meta=None):
     import librosa
     t0 = time.perf_counter()
+    out_npz = out_npz or (OUT_NPZ_V7 if with_clap else OUT_NPZ)
+    out_meta = out_meta or (OUT_META_V7 if with_clap else OUT_META)
     os.makedirs(DATASET_DIR, exist_ok=True)
     if os.path.isdir(TMP_DIR):
         shutil.rmtree(TMP_DIR, ignore_errors=True)
@@ -114,6 +120,9 @@ def main(n_per_seed=140, max_workers=6):
 
     registry = json.load(open(vcs.SEED_REGISTRY_PATH, encoding="utf-8"))
     bleed_pool = _load_bleed_pool()
+    if with_clap:
+        # Warm-load CLAP on GPU before launching worker threads
+        clap_scorer._get_clap()
 
     rng_master = np.random.default_rng(42)
     jobs = []
@@ -179,21 +188,28 @@ def main(n_per_seed=140, max_workers=6):
                 y = y + gain_b * b_seg
 
             feat = af.extract_features(y, sr=22050)
+            clap_emb = None
+            if with_clap:
+                clap_emb = clap_scorer.audio_embedding(y.astype(np.float32), sr=22050)
+                if clap_emb is None:
+                    clap_emb = np.zeros(sm.CLAP_DIM, dtype=np.float32)
             y_seed = sm.SEED_TO_IDX[seed_name]
             y_param = sm.encode_params(sfz_cfg, seed_name)
             kb_oh = sm.KB_TO_OH[kb_role]
-            return feat, y_seed, y_param, kb_oh
+            return feat, clap_emb, y_seed, y_param, kb_oh
         finally:
             for p in (sfz_path, wav_path):
                 if os.path.isfile(p):
                     os.unlink(p)
 
-    X_list, ys_list, yp_list, kb_list = [], [], [], []
-    print(f"Generating {len(jobs)} synthetic ground-truth pairs ({max_workers} workers)...", flush=True)
+    X_list, xc_list, ys_list, yp_list, kb_list = [], [], [], [], []
+    print(f"Generating {len(jobs)} synthetic ground-truth pairs (with_clap={with_clap}, {max_workers} workers)...", flush=True)
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
         for i, res in enumerate(ex.map(worker, jobs)):
-            feat, ys, yp, kb = res
+            feat, c_emb, ys, yp, kb = res
             X_list.append(feat)
+            if with_clap:
+                xc_list.append(c_emb)
             ys_list.append(ys)
             yp_list.append(yp)
             kb_list.append(kb)
@@ -209,19 +225,38 @@ def main(n_per_seed=140, max_workers=6):
     assert not np.isnan(X).any(), "NaNs in X"
     assert not np.isnan(y_params).any(), "NaNs in y_params"
 
-    np.savez_compressed(OUT_NPZ, X=X, y_seed=y_seed, y_params=y_params, kb_role=kb_role)
+    save_kwargs = dict(X=X, y_seed=y_seed, y_params=y_params, kb_role=kb_role)
+    if with_clap:
+        X_clap = np.stack(xc_list).astype(np.float32)
+        assert not np.isnan(X_clap).any(), "NaNs in X_clap"
+        save_kwargs["X_clap"] = X_clap
+    np.savez_compressed(out_npz, **save_kwargs)
     meta = {
         "n_samples": int(len(X)),
         "n_per_seed": n_per_seed,
+        "with_clap": bool(with_clap),
         "seed_vocab": sm.SEED_VOCAB,
         "param_names": sm.PARAM_NAMES,
         "elapsed_s": round(time.perf_counter() - t0, 2),
-        "npz_path": os.path.abspath(OUT_NPZ),
+        "npz_path": os.path.abspath(out_npz),
     }
-    with open(OUT_META, "w", encoding="utf-8") as f:
+    with open(out_meta, "w", encoding="utf-8") as f:
         json.dump(meta, f, ensure_ascii=False, indent=2)
     print(json.dumps(meta, indent=2))
 
 
 if __name__ == "__main__":
-    main()
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--n-per-seed", type=int, default=140)
+    ap.add_argument("--max-workers", type=int, default=6)
+    ap.add_argument("--with-clap", action="store_true")
+    ap.add_argument("--out-npz", default="")
+    ap.add_argument("--out-meta", default="")
+    args = ap.parse_args()
+    main(
+        n_per_seed=args.n_per_seed,
+        max_workers=args.max_workers,
+        with_clap=args.with_clap,
+        out_npz=args.out_npz or None,
+        out_meta=args.out_meta or None,
+    )

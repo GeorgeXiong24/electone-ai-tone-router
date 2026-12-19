@@ -1,4 +1,8 @@
 .commandcode/
+.gemini/
+.claude/
+.cursor/
+.windsurf/
 .acl-recovery/
 tools/
 workspace/
@@ -41,19 +45,42 @@ id_ed25519
 Thumbs.db
 Desktop.ini
 
-# Large model weights, datasets, and audio artifacts
+# Large model weights, datasets, sampler banks, and audio artifacts
 *.pt
+*.pth
 *.bin
 *.safetensors
 *.onnx
 *.ckpt
 *.npz
+*.npy
+*.h5
+*.hdf5
 *.wav
 *.flac
 *.mp3
+*.ogg
+*.m4a
+*.aac
+*.opus
 *.mid
 *.midi
+*.sf2
+*.sfz
+*.vital
 *.cantabileSong
+
+# Local build, cache, and editor backup files
+*.pyo
+*.pyd
+*.egg-info/
+*.bak
+*.orig
+*.swp
+*~
+npm-debug.log*
+*_local.json
+*_secrets.json
 
 # Local IDE settings
 .vscode/

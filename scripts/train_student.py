@@ -1,4 +1,5 @@
-"""Train VoiceConfigStudent on synthetic ground-truth pairs (Phase 1.2, RTX 5070)."""
+"""Train VoiceConfigStudent on synthetic ground-truth pairs (Phase 1.2 / deep_v7, RTX 5070)."""
+import argparse
 import json
 import os
 import sys
@@ -18,14 +19,17 @@ CKPT_PATH = os.path.join(MODEL_DIR, "student_phase12.pt")
 METRICS_PATH = os.path.join(MODEL_DIR, "student_phase12_metrics.json")
 
 
-def main(epochs=180, batch_size=64, lr=2e-3):
+def main(epochs=180, batch_size=64, lr=1.5e-3, npz_path=NPZ_PATH,
+         out_ckpt=CKPT_PATH, metrics_out=METRICS_PATH, weight_decay=1e-2):
     t0 = time.perf_counter()
-    os.makedirs(MODEL_DIR, exist_ok=True)
-    data = np.load(NPZ_PATH)
+    os.makedirs(os.path.dirname(os.path.abspath(out_ckpt)), exist_ok=True)
+    data = np.load(npz_path)
     X_raw = data["X"].astype(np.float32)
     y_seed = data["y_seed"].astype(np.int64)
     y_params = data["y_params"].astype(np.float32)
     kb_role = data["kb_role"].astype(np.float32)
+    use_clap = "X_clap" in data.files
+    X_clap = data["X_clap"].astype(np.float32) if use_clap else None
 
     # Stratified 85/15 train/val split
     rng = np.random.default_rng(42)
@@ -39,12 +43,14 @@ def main(epochs=180, batch_size=64, lr=2e-3):
     train_idx = np.array(train_idx, dtype=np.int64)
     val_idx = np.array(val_idx, dtype=np.int64)
 
-    # Standardize 84-dim audio features on train split only; append 3-dim kb_role
+    # Standardize 84-dim audio features on train split only; append [optional 512-dim CLAP] + 3-dim kb_role
     feat_mean = X_raw[train_idx].mean(axis=0)
     feat_std = X_raw[train_idx].std(axis=0) + 1e-6
 
     def build_in(idxs):
         Xn = (X_raw[idxs] - feat_mean) / feat_std
+        if use_clap:
+            return np.concatenate([Xn, X_clap[idxs], kb_role[idxs]], axis=1).astype(np.float32)
         return np.concatenate([Xn, kb_role[idxs]], axis=1).astype(np.float32)
 
     X_tr = torch.from_numpy(build_in(train_idx))
@@ -55,14 +61,18 @@ def main(epochs=180, batch_size=64, lr=2e-3):
     ys_va = torch.from_numpy(y_seed[val_idx])
     yp_va = torch.from_numpy(y_params[val_idx])
 
+    in_dim = sm.FUSED_IN_DIM if use_clap else sm.LEGACY_IN_DIM
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Training VoiceConfigStudent on {device} | train={len(X_tr)} val={len(X_va)}", flush=True)
+    print(f"Training VoiceConfigStudent on {device} | use_clap={use_clap} in_dim={in_dim} train={len(X_tr)} val={len(X_va)}", flush=True)
 
     torch.manual_seed(42)
-    model = sm.VoiceConfigStudent(in_dim=87, n_seeds=len(sm.SEED_VOCAB), n_params=len(sm.PARAM_NAMES)).to(device)
-    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+    model = sm.VoiceConfigStudent(
+        in_dim=in_dim, n_seeds=len(sm.SEED_VOCAB), n_params=len(sm.PARAM_NAMES),
+        use_clap=use_clap, dropout=0.25 if use_clap else 0.15,
+    ).to(device)
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
-    ce_loss = nn.CrossEntropyLoss()
+    ce_loss = nn.CrossEntropyLoss(label_smoothing=0.05 if use_clap else 0.0)
     reg_loss = nn.SmoothL1Loss()
 
     tr_loader = DataLoader(TensorDataset(X_tr, ys_tr, yp_tr), batch_size=batch_size, shuffle=True)
@@ -78,6 +88,13 @@ def main(epochs=180, batch_size=64, lr=2e-3):
         tr_loss_acc = 0.0
         for bx, bys, byp in tr_loader:
             bx, bys, byp = bx.to(device), bys.to(device), byp.to(device)
+            if use_clap:
+                noise = torch.zeros_like(bx)
+                noise[:, :sm.ACOUSTIC_DIM] = torch.randn_like(bx[:, :sm.ACOUSTIC_DIM]) * 0.05
+                noise[:, sm.ACOUSTIC_DIM:sm.ACOUSTIC_DIM + sm.CLAP_DIM] = torch.randn_like(
+                    bx[:, sm.ACOUSTIC_DIM:sm.ACOUSTIC_DIM + sm.CLAP_DIM]
+                ) * 0.02
+                bx = bx + noise
             opt.zero_grad()
             s_log, p_pred = model(bx)
             loss = ce_loss(s_log, bys) + 2.0 * reg_loss(p_pred, byp)
@@ -104,7 +121,6 @@ def main(epochs=180, batch_size=64, lr=2e-3):
                 "val_seed_acc_pct": round(acc, 2),
                 "val_param_mae_norm": round(param_mae_norm, 4),
             }
-            # Per-param MAE in physical units
             vp_np = vp_pred.cpu().numpy()
             yt_np = yp_va_d.cpu().numpy()
             ys_np = ys_va_d.cpu().numpy()
@@ -129,22 +145,34 @@ def main(epochs=180, batch_size=64, lr=2e-3):
         "seed_vocab": sm.SEED_VOCAB,
         "param_names": sm.PARAM_NAMES,
         "hidden": 384,
+        "use_clap": use_clap,
+        "in_dim": in_dim,
+        "dropout": 0.25 if use_clap else 0.15,
         "stats": best_stats,
-    }, CKPT_PATH)
+    }, out_ckpt)
 
     metrics = {
         "device": str(device),
+        "use_clap": use_clap,
+        "in_dim": in_dim,
         "n_train": int(len(X_tr)),
         "n_val": int(len(X_va)),
         "epochs": epochs,
         "elapsed_s": round(time.perf_counter() - t0, 2),
-        "checkpoint": os.path.abspath(CKPT_PATH),
+        "checkpoint": os.path.abspath(out_ckpt),
         **best_stats,
     }
-    with open(METRICS_PATH, "w", encoding="utf-8") as f:
+    with open(metrics_out, "w", encoding="utf-8") as f:
         json.dump(metrics, f, ensure_ascii=False, indent=2)
     print(json.dumps(metrics, indent=2))
 
 
 if __name__ == "__main__":
-    main()
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--npz", default=NPZ_PATH)
+    ap.add_argument("--out-ckpt", default=CKPT_PATH)
+    ap.add_argument("--metrics-out", default=METRICS_PATH)
+    ap.add_argument("--epochs", type=int, default=180)
+    ap.add_argument("--lr", type=float, default=1.5e-3)
+    args = ap.parse_args()
+    main(epochs=args.epochs, lr=args.lr, npz_path=args.npz, out_ckpt=args.out_ckpt, metrics_out=args.metrics_out)
