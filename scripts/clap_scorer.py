@@ -30,11 +30,14 @@ _SEED_PROMPTS = {
     "piano": "solo acoustic grand piano playing chords and melody",
     "electric_piano": "vintage rhodes electric piano playing warm chords",
     "acoustic_guitar": "solo acoustic steel-string or nylon guitar plucked strings",
+    "electric_guitar": "clean electric guitar playing chords and melodic notes",
     "bass": "solo electric bass guitar low-end groove",
     "violin": "solo violin bowed string instrument playing melody",
     "strings_ensemble": "orchestral string ensemble violins and cellos playing sustained harmonies",
     "flute": "solo concert flute woodwind instrument playing melody",
     "saxophone": "solo tenor saxophone jazz woodwind instrument",
+    "trumpet": "solo jazz or classical brass trumpet playing melody",
+    "organ": "pipe organ or church organ playing sustained chords and melodies",
 }
 
 _CACHE = {"model": None, "processor": None, "device": None, "failed": False, "text_embeds": {}}

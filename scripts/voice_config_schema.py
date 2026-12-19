@@ -81,7 +81,11 @@ DEFAULT_CONFIG = {
 }
 
 ALLOWED_ENGINES = {"anchor_sfz", "seed_sfz", "vital_wavetable", "piano_seed"}
-ALLOWED_SEEDS = {"none", "piano", "electric_piano", "acoustic_guitar", "bass", "violin", "strings_ensemble", "flute", "saxophone"}
+ALLOWED_SEEDS = {
+    "none", "piano", "electric_piano", "acoustic_guitar", "bass",
+    "violin", "strings_ensemble", "flute", "saxophone",
+    "electric_guitar", "trumpet", "organ",
+}
 SEED_REGISTRY_PATH = os.path.join(_cache_env.WORKSPACE, "libraries", "seed_registry.json")
 
 _KB_MAP = {
@@ -136,10 +140,14 @@ def validate_and_clamp(cfg):
     if out["engine"] == "seed_sfz":
         if out["seed_instrument"] in ("violin", "strings_ensemble", "flute"):
             min_cut = 4500.0
+        elif out["seed_instrument"] == "trumpet":
+            min_cut = 3500.0
         elif out["seed_instrument"] == "electric_piano":
             min_cut = 1400.0
         elif out["seed_instrument"] in ("piano", "acoustic_guitar", "saxophone"):
             min_cut = 3000.0
+        elif out["seed_instrument"] in ("electric_guitar", "organ"):
+            min_cut = 2400.0
         else:
             min_cut = 1500.0
         if out["sfz"]["cutoff_hz"] < min_cut:
@@ -151,7 +159,7 @@ def validate_and_clamp(cfg):
             if v < -9.0 or v > hi_eq:
                 out["sfz"][eq_k] = float(np.clip(v, -9.0, hi_eq))
                 clamped.append(f"sfz.{eq_k} (seed-bounds)")
-        if out["seed_instrument"] in ("violin", "strings_ensemble", "flute"):
+        if out["seed_instrument"] in ("violin", "strings_ensemble", "flute", "trumpet"):
             if out["sfz"]["eq3_db"] < -6.0:
                 out["sfz"]["eq3_db"] = -6.0
                 clamped.append("sfz.eq3_db (preserve-air)")
@@ -297,7 +305,7 @@ def _write_seed_sfz_from_cfg(out_sfz, seed_sfz_path, sfz_cfg, keyboard, volume_d
 
 
 def _phrase_for_keyboard(kb_cn, seed_instrument="none"):
-    if seed_instrument in ("violin", "strings_ensemble", "flute", "saxophone"):
+    if seed_instrument in ("violin", "strings_ensemble", "flute", "saxophone", "trumpet"):
         # Sustained, legato melodic phrase so bowed/wind seeds play their real sustain
         return [
             (0.0, 1.05, 64, 0.85),
@@ -339,15 +347,18 @@ def _estimate_stem_median_midi(wav_path):
 _SEED_MIDI_BOUNDS = {
     "bass": (28, 64),
     "acoustic_guitar": (40, 84),
+    "electric_guitar": (40, 84),
     "violin": (55, 96),
     "strings_ensemble": (36, 96),
     "flute": (60, 96),
     "saxophone": (46, 84),
+    "trumpet": (52, 86),
     "piano": (36, 96),
     "electric_piano": (36, 96),
+    "organ": (36, 96),
 }
 
-_CHORDAL_SEEDS = {"piano", "electric_piano", "acoustic_guitar", "strings_ensemble"}
+_CHORDAL_SEEDS = {"piano", "electric_piano", "acoustic_guitar", "electric_guitar", "strings_ensemble", "organ"}
 
 
 def _transcribe_polyphonic_cqt(seg, sr, lo, hi, max_notes=4):

@@ -22,19 +22,24 @@ OUT_NPZ = os.path.join(DATASET_DIR, "synthetic_phase12.npz")
 OUT_META = os.path.join(DATASET_DIR, "synthetic_phase12_meta.json")
 OUT_NPZ_V7 = os.path.join(DATASET_DIR, "synthetic_v7.npz")
 OUT_META_V7 = os.path.join(DATASET_DIR, "synthetic_v7_meta.json")
+OUT_NPZ_V8 = os.path.join(DATASET_DIR, "synthetic_v8.npz")
+OUT_META_V8 = os.path.join(DATASET_DIR, "synthetic_v8_meta.json")
 
 SEED_REGISTER = {
     "piano": (48, 79, "right", 0.55),
     "electric_piano": (48, 76, "right", 0.65),
     "acoustic_guitar": (40, 67, "left", 0.50),
+    "electric_guitar": (40, 74, "left", 0.55),
     "bass": (28, 48, "pedal", 0.75),
     "violin": (57, 81, "right", 0.85),
     "strings_ensemble": (52, 84, "right", 0.90),
     "flute": (60, 84, "right", 0.85),
     "saxophone": (52, 74, "right", 0.80),
+    "trumpet": (55, 82, "right", 0.85),
+    "organ": (42, 84, "right", 0.90),
 }
 
-_CHORDAL_SEEDS = {"piano", "electric_piano", "acoustic_guitar", "strings_ensemble"}
+_CHORDAL_SEEDS = {"piano", "electric_piano", "acoustic_guitar", "electric_guitar", "strings_ensemble", "organ"}
 
 
 def _random_phrase(rng, lo_midi, hi_midi, note_dur, polyphonic=False):

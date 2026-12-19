@@ -353,6 +353,148 @@ def _local_dsp_optimize(song, keyboard, stem, init_cfg, cleaned_wav, target_midi
     return best_track["cfg"], before_score, best_track["local"]
 
 
+def trust_region_polish(song, keyboard, stem, student_cfg, cleaned_wav, run_root,
+                        cached_events=None, max_evals=8, prior_weight=3.0):
+    """Fast prior-regularized trust-region DSP polish for 1-shot Student inference.
+
+    Stage A: 2-pass bounded analytical auto-EQ (clamped within +/-5.5 dB of Student prior).
+    Stage B: Bounded Powell search (<= max_evals renders) in a trust region centered on
+             Student's perceptual prior across cutoff_hz, hpf_hz, eq1/2/3_db, ampeg_release
+             (and ampeg_attack for sustained seeds).
+    """
+    import copy
+    from scipy.optimize import minimize
+
+    seed_name = student_cfg["seed_instrument"]
+    opt_dir = os.path.join(run_root, "_tr_polish")
+    os.makedirs(opt_dir, exist_ok=True)
+
+    student_vec = sm.encode_params(student_cfg["sfz"], seed_name)
+    sustained_seeds = {"violin", "strings_ensemble", "flute", "saxophone", "trumpet", "organ"}
+    opt_params = ["cutoff_hz", "hpf_hz", "eq1_db", "eq2_db", "eq3_db", "ampeg_release"]
+    if seed_name in sustained_seeds:
+        opt_params.append("ampeg_attack")
+    opt_indices = [sm.PARAM_NAMES.index(p) for p in opt_params]
+
+    def _score_obj(cfg, metrics):
+        vec = sm.encode_params(cfg["sfz"], seed_name)
+        prior_pen = float(np.sum((vec[opt_indices] - student_vec[opt_indices]) ** 2))
+        eq_pen = 0.20 * pe.eq_effort_penalty(cfg["sfz"])
+        clip_pen = 40.0 if metrics.get("clipping") else 0.0
+        return float(metrics["local_score"]) - eq_pen - float(prior_weight) * prior_pen - clip_pen
+
+    def eval_cfg(cfg, tag, use_clap=False):
+        b = vcs.compile_and_render(
+            song, keyboard, stem, cfg, os.path.join(opt_dir, tag),
+            cached_clean_wav=cleaned_wav, cached_events=cached_events,
+        )
+        m = pe.evaluate_pair(
+            cleaned_wav, b["audition_wav"],
+            aligned_phrase=True, apply_eval_reverb=True,
+            use_clap=use_clap, seed_instrument=seed_name,
+        )
+        return b, m, _score_obj(b["config"], m)
+
+    init_b, init_m, init_obj = eval_cfg(copy.deepcopy(student_cfg), "init", use_clap=False)
+    best_b, best_m, best_obj = init_b, init_m, init_obj
+    cached_ev = cached_events or init_b.get("events")
+
+    def _is_better(cand_m, cand_obj):
+        if best_m.get("clipping") and not cand_m.get("clipping"):
+            return True
+        if cand_m.get("clipping"):
+            return False
+        return cand_obj > best_obj
+
+    # Stage A: 2-pass prior-clamped analytical auto-EQ
+    cur_cfg, cur_m = init_b["config"], init_m
+    for p_idx in range(2):
+        cand_cfg = _analytical_auto_eq(cur_cfg, cur_m)
+        # Keep analytical EQ within +/-5.5 dB of Student prior so wrong-band spikes don't ruin timbre
+        for eq_k in ("eq1_db", "eq2_db", "eq3_db"):
+            s_val = float(student_cfg["sfz"].get(eq_k, 0.0))
+            c_val = float(cand_cfg["sfz"].get(eq_k, 0.0))
+            cand_cfg["sfz"][eq_k] = round(float(np.clip(c_val, s_val - 5.5, s_val + 5.5)), 3)
+        cand_cfg, _ = vcs.validate_and_clamp(cand_cfg)
+        b_a, m_a, obj_a = eval_cfg(cand_cfg, f"aeq_{p_idx}", use_clap=False)
+        cur_cfg, cur_m = b_a["config"], m_a
+        if _is_better(m_a, obj_a):
+            best_b, best_m, best_obj = b_a, m_a, obj_a
+
+    # Stage B: Fast trust-region Powell around best Stage-A / Student point
+    base_vec = sm.encode_params(best_b["config"]["sfz"], seed_name)
+    x0 = np.array([base_vec[idx] for idx in opt_indices], dtype=np.float64)
+
+    tr_radius = {
+        "cutoff_hz": (0.38, 0.30),
+        "hpf_hz": (0.25, 0.30),
+        "eq1_db": (0.26, 0.26),
+        "eq2_db": (0.26, 0.26),
+        "eq3_db": (0.26, 0.26),
+        "ampeg_release": (0.22, 0.22),
+        "ampeg_attack": (0.22, 0.22),
+    }
+    tr_bounds = []
+    for p_name, idx in zip(opt_params, opt_indices):
+        r_lo, r_hi = tr_radius.get(p_name, (0.25, 0.25))
+        center = float(student_vec[idx]) if p_name in ("cutoff_hz", "hpf_hz", "ampeg_release", "ampeg_attack") else float(base_vec[idx])
+        lo = max(0.0, min(float(base_vec[idx]), center - r_lo))
+        hi = min(1.0, max(float(base_vec[idx]), center + r_hi))
+        if hi - lo < 0.05:
+            lo, hi = max(0.0, center - 0.15), min(1.0, center + 0.15)
+        tr_bounds.append((lo, hi))
+
+    eval_counter = {"n": 0}
+    best_track = {"b": best_b, "m": best_m, "obj": best_obj}
+
+    def powell_obj(x):
+        if eval_counter["n"] >= max_evals:
+            return -best_track["obj"]
+        vec = base_vec.copy()
+        for j, idx in enumerate(opt_indices):
+            lo, hi = tr_bounds[j]
+            vec[idx] = float(np.clip(x[j], lo, hi))
+        cand = sm.decode_params(vec, seed_name)
+        tag = f"tr_{eval_counter['n']:02d}"
+        eval_counter["n"] += 1
+        b_c, m_c, obj_c = eval_cfg(cand, tag, use_clap=False)
+        better = (
+            (best_track["m"].get("clipping") and not m_c.get("clipping"))
+            or (not m_c.get("clipping") and obj_c > best_track["obj"])
+        )
+        if better:
+            best_track["b"] = b_c
+            best_track["m"] = m_c
+            best_track["obj"] = obj_c
+        return -obj_c
+
+    if max_evals > 0:
+        try:
+            minimize(
+                powell_obj, x0, method="Powell",
+                bounds=tr_bounds,
+                options={"maxfev": max_evals, "xtol": 0.08, "ftol": 0.6},
+            )
+        except Exception:
+            pass
+
+    final_b = best_track["b"]
+    # Final authoritative evaluation with CLAP enabled
+    final_m = pe.evaluate_pair(
+        cleaned_wav, final_b["audition_wav"],
+        aligned_phrase=True, apply_eval_reverb=True,
+        use_clap=True, seed_instrument=seed_name,
+    )
+    summary = {
+        "before_local_score": float(init_m["local_score"]),
+        "after_local_score": float(final_m["local_score"]),
+        "delta_local_score": round(float(final_m["local_score"]) - float(init_m["local_score"]), 2),
+        "tr_evals": int(eval_counter["n"]),
+        "improved": final_b is not init_b,
+    }
+    return final_b, final_m, summary
+
+
 def deepseek_plan_next(current_cfg, metrics, qwen_critique, history=None, allow_seed_switch=True, allowed_seeds=None):
     """DeepSeek-V4.1-Flash proposes the next bounded VoiceConfig JSON."""
     eng = current_cfg.get("engine", "anchor_sfz")

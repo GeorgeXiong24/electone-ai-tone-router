@@ -44,6 +44,7 @@ def _normalize_rms(y, target_rms=0.1):
 _SEED_BAND_WEIGHTS = {
     "flute": np.array([0.0, 0.1, 0.7, 1.0, 1.0, 1.0, 1.0, 0.8], dtype=np.float64),
     "violin": np.array([0.0, 0.2, 0.9, 1.0, 1.0, 1.0, 1.0, 0.9], dtype=np.float64),
+    "trumpet": np.array([0.0, 0.2, 0.9, 1.0, 1.0, 1.0, 1.0, 0.9], dtype=np.float64),
     "bass": np.array([1.0, 1.0, 1.0, 1.0, 0.8, 0.5, 0.3, 0.1], dtype=np.float64),
 }
 

@@ -90,8 +90,12 @@ def build_registry():
     salamander_sfz = r"D:\SampleLibraries\AccurateSalamanderGrandPianoV6.2e_48khz24bit\sfz_live\Accurate-SalamanderGrandPiano_flat.Recommended.sfz"
     rhodes_sfz = os.path.join(LIB_ROOT, "jrhodes3d", "jRhodes3d-st.sfz")
     violin_sfz = os.path.join(LIB_ROOT, "vsco2-ce", "SViolinVib.sfz")
+    strings_sfz = os.path.join(LIB_ROOT, "vsco2-ce", "StringsSectionFull.sfz")
     flute_sfz = os.path.join(LIB_ROOT, "vsco2-ce", "FluteSusVib.sfz")
     sax_sfz = os.path.join(LIB_ROOT, "vcsl", "Aerophones", "Reed Aerophones", "Tenor Saxophone - Vibrato.sfz")
+    eguitar_sfz = os.path.join(LIB_ROOT, "freepats_eguitar", "EGuitarFSBS-clean bridge 20260807.sfz")
+    trumpet_sfz = os.path.join(LIB_ROOT, "vsco2-ce", "TrumpetSusVib.sfz")
+    organ_sfz = os.path.join(LIB_ROOT, "vsco2-ce", "OrganQuiet.sfz")
 
     registry = {
         "piano": {
@@ -109,7 +113,7 @@ def build_registry():
             "min_cutoff_hz": 2200.0,
             "default_attack": 0.002,
             "default_release": 0.40,
-            "volume_db": 4.0,
+            "volume_db": -6.0,
             "sustained": False,
         },
         "acoustic_guitar": {
@@ -139,6 +143,15 @@ def build_registry():
             "volume_db": 14.0,
             "sustained": True,
         },
+        "strings_ensemble": {
+            "sfz_path": os.path.abspath(strings_sfz),
+            "default_cutoff_hz": 13000.0,
+            "min_cutoff_hz": 4500.0,
+            "default_attack": 0.035,
+            "default_release": 0.55,
+            "volume_db": 6.0,
+            "sustained": True,
+        },
         "flute": {
             "sfz_path": os.path.abspath(flute_sfz),
             "default_cutoff_hz": 8500.0,
@@ -157,6 +170,33 @@ def build_registry():
             "volume_db": 6.0,
             "sustained": True,
         },
+        "electric_guitar": {
+            "sfz_path": os.path.abspath(eguitar_sfz),
+            "default_cutoff_hz": 7000.0,
+            "min_cutoff_hz": 2400.0,
+            "default_attack": 0.002,
+            "default_release": 0.35,
+            "volume_db": 0.0,
+            "sustained": False,
+        },
+        "trumpet": {
+            "sfz_path": os.path.abspath(trumpet_sfz),
+            "default_cutoff_hz": 11000.0,
+            "min_cutoff_hz": 3500.0,
+            "default_attack": 0.015,
+            "default_release": 0.35,
+            "volume_db": 12.0,
+            "sustained": True,
+        },
+        "organ": {
+            "sfz_path": os.path.abspath(organ_sfz),
+            "default_cutoff_hz": 9000.0,
+            "min_cutoff_hz": 2400.0,
+            "default_attack": 0.010,
+            "default_release": 0.30,
+            "volume_db": 11.0,
+            "sustained": True,
+        },
     }
 
     for k, v in registry.items():
@@ -169,22 +209,40 @@ def build_registry():
 
 
 def verify_registry(registry):
+    import voice_config_schema as vcs
     smoke_dir = os.path.join(_cache_env.WORKSPACE, "ai_trainer", "smoke", "seeds")
     os.makedirs(smoke_dir, exist_ok=True)
     results = {}
     for name, info in registry.items():
         if name == "bass":
-            events = [(0.0, 0.9, 36, 0.85), (1.0, 0.9, 43, 0.85)]
-        elif info["sustained"]:
-            events = [(0.0, 1.1, 64, 0.85), (1.15, 1.1, 67, 0.85), (2.3, 1.1, 72, 0.85)]
+            events = [(0.0, 1.0, 36, 0.90), (0.0, 1.0, 43, 0.85), (1.1, 1.0, 33, 0.92)]
+        elif info["sustained"] and name not in ("strings_ensemble", "organ"):
+            events = [(0.0, 1.0, 67, 0.90), (0.0, 1.0, 72, 0.85), (1.1, 1.0, 76, 0.92)]
         else:
-            events = [(0.0, 0.8, 60, 0.85), (0.85, 0.8, 64, 0.85), (1.7, 0.8, 67, 0.85)]
+            # 4-note polyphonic chord test to catch polyphonic headroom clipping
+            events = [
+                (0.0, 1.2, 48, 0.90), (0.0, 1.2, 60, 0.88),
+                (0.0, 1.2, 64, 0.88), (0.0, 1.2, 67, 0.88),
+                (1.3, 1.2, 53, 0.90), (1.3, 1.2, 60, 0.88),
+                (1.3, 1.2, 65, 0.88), (1.3, 1.2, 69, 0.88),
+            ]
+        cfg = dict(vcs.DEFAULT_CONFIG["sfz"])
+        cfg["cutoff_hz"] = info["default_cutoff_hz"]
+        cfg["ampeg_attack"] = info["default_attack"]
+        cfg["ampeg_release"] = info["default_release"]
+        sfz_wrapped = os.path.join(smoke_dir, f"seed_{name}.sfz")
+        vcs._write_seed_sfz_from_cfg(
+            sfz_wrapped, info["sfz_path"], cfg, "right",
+            volume_db=float(info.get("volume_db", 0.0)),
+        )
         out_wav = os.path.join(smoke_dir, f"seed_{name}.wav")
-        r = nr.render_sfz(info["sfz_path"], events, out_wav, sr=44100)
+        r = nr.render_sfz(sfz_wrapped, events, out_wav, sr=44100)
         results[name] = r
-        print(f"  [{name:15s}] renderer={r['renderer']} peak={r['peak_dbfs']} dBFS rms={r['rms_dbfs']} dBFS")
+        print(f"  [{name:18s}] renderer={r['renderer']} peak={r['peak_dbfs']:6.2f} dBFS rms={r['rms_dbfs']:6.2f} dBFS")
         if r["peak_dbfs"] < -38.0:
             raise RuntimeError(f"Seed {name} rendered near-silent: {r}")
+        if r["peak_dbfs"] >= -0.5:
+            raise RuntimeError(f"Seed {name} clipped on polyphonic chord (peak={r['peak_dbfs']} dBFS): lower volume_db!")
     return results
 
 

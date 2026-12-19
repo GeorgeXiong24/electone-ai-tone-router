@@ -1,4 +1,4 @@
-"""Run 1-shot inference with pretrained Student Model on a song and write .json + .md report (Phase 1.2)."""
+"""Run 1-shot inference with pretrained Student Model on a song and write .json + .md report."""
 import argparse
 import copy
 import json
@@ -18,8 +18,19 @@ import student_model as sm  # noqa: E402
 import voice_config_schema as vcs  # noqa: E402
 import perceptual_eval as pe  # noqa: E402
 
-DEFAULT_CKPT = os.path.join(_cache_env.WORKSPACE, "ai_trainer", "models", "student_phase12.pt")
-DEFAULT_METRICS = os.path.join(_cache_env.WORKSPACE, "ai_trainer", "models", "student_phase12_metrics.json")
+
+def resolve_default_checkpoint():
+    """Pick the newest available Student checkpoint in workspace/ai_trainer/models/."""
+    mdir = os.path.join(_cache_env.WORKSPACE, "ai_trainer", "models")
+    for name in ("student_v8.pt", "student_v7.pt", "student_phase13.pt", "student_phase12.pt"):
+        p = os.path.join(mdir, name)
+        if os.path.isfile(p):
+            return p
+    return os.path.join(mdir, "student_v8.pt")
+
+
+DEFAULT_CKPT = resolve_default_checkpoint()
+DEFAULT_METRICS = DEFAULT_CKPT.replace(".pt", "_metrics.json")
 
 
 def _stem_activity(path):
@@ -43,6 +54,24 @@ def _stem_activity(path):
     return rms_dbfs, loud_pct
 
 
+def _envelope_corr(path_a, path_b, sr=11025):
+    """Fast frame-wise RMS envelope correlation between two stems (for cross-stem bleed detection)."""
+    try:
+        import librosa
+        ya, _ = librosa.load(path_a, sr=sr, mono=True, duration=30.0)
+        yb, _ = librosa.load(path_b, sr=sr, mono=True, duration=30.0)
+        n = min(len(ya), len(yb))
+        if n < 2048:
+            return 0.0
+        ea = librosa.feature.rms(y=ya[:n], frame_length=1024, hop_length=512)[0]
+        eb = librosa.feature.rms(y=yb[:n], frame_length=1024, hop_length=512)[0]
+        if np.std(ea) < 1e-9 or np.std(eb) < 1e-9:
+            return 0.0
+        return float(np.corrcoef(ea, eb)[0, 1])
+    except Exception:
+        return 0.0
+
+
 def _find_stem(stem_dir, name):
     for ext in (".flac", ".wav"):
         cand = os.path.join(stem_dir, f"{name}{ext}")
@@ -51,9 +80,119 @@ def _find_stem(stem_dir, name):
     return None
 
 
-def run_inference(song, ckpt_path=DEFAULT_CKPT, report_prefix="phase12",
-                  clap_verify_other=True, polish=True):
+def detect_cross_stem_bleed(stem_paths, stem_stats, use_clap=True):
+    """Identify secondary Demucs/BS-RoFormer bleed stems (e.g. piano/EP leaking into `other` or `guitar`).
+
+    Uses level gap + activity ratio + CLAP timbre similarity (two stems with the same timbre
+    where one is significantly quieter/less active indicate splitter leakage rather than two
+    independent instruments). Returns `stem_name -> bleed_reason`.
+    """
+    bleed = {}
+    active = {
+        s: st for s, st in stem_stats.items()
+        if s in ("guitar", "piano", "bass", "other")
+        and st["rms_dbfs"] > -32.0 and st["loud_active_pct"] >= 10.0
+    }
+    if len(active) <= 1:
+        return bleed
+
+    def _sim(a, b):
+        if not use_clap:
+            return 0.0
+        try:
+            import clap_scorer as cs
+            v = cs.clap_audio_similarity(stem_paths[a], stem_paths[b])
+            return float(v) if v is not None else 0.0
+        except Exception:
+            return 0.0
+
+    # 1. Check `other` against stronger `piano` or `guitar`
+    if "other" in active:
+        o_rms = active["other"]["rms_dbfs"]
+        o_loud = active["other"]["loud_active_pct"]
+        for primary in ("piano", "guitar"):
+            if primary not in active:
+                continue
+            p_rms = active[primary]["rms_dbfs"]
+            p_loud = active[primary]["loud_active_pct"]
+            diff_db = p_rms - o_rms
+            if diff_db >= 9.0:
+                bleed["other"] = f"cross_bleed_of_{primary} (-{diff_db:.1f}dB)"
+                break
+            if diff_db >= 2.5:
+                sim = _sim("other", primary)
+                if sim >= 0.62 or (diff_db >= 4.5 and o_loud <= 0.90 * p_loud and sim >= 0.40):
+                    bleed["other"] = f"cross_bleed_of_{primary} (-{diff_db:.1f}dB, clap={sim:.2f})"
+                    break
+
+    # 2. Check `guitar` against stronger `piano`, `other`, or `bass`
+    if "guitar" in active:
+        g_rms = active["guitar"]["rms_dbfs"]
+        g_loud = active["guitar"]["loud_active_pct"]
+        for primary in ("piano", "other", "bass"):
+            if primary not in active or primary in bleed:
+                continue
+            p_rms = active[primary]["rms_dbfs"]
+            p_loud = active[primary]["loud_active_pct"]
+            diff_db = p_rms - g_rms
+            if diff_db >= 10.0:
+                bleed["guitar"] = f"cross_bleed_of_{primary} (-{diff_db:.1f}dB)"
+                break
+            if diff_db >= 2.5 and g_loud < 0.72 * p_loud:
+                sim = _sim("guitar", primary)
+                if sim >= 0.60 or (diff_db >= 6.0 and sim >= 0.48):
+                    bleed["guitar"] = f"cross_bleed_of_{primary} (-{diff_db:.1f}dB, clap={sim:.2f})"
+                    break
+
+    return bleed
+
+
+def assign_song_keyboards(active_stems, stem_stats):
+    """Song-level unique 3-keyboard arbitration (right / left / pedal).
+
+    Guarantees `right`, `left`, and `pedal` never collide when both `piano` and `other`
+    are genuinely active (e.g. solo violin/sax over piano accompaniment).
+    """
+    kb_assign = {}
+    if "bass" in active_stems:
+        kb_assign["bass"] = "pedal"
+
+    has_other = "other" in active_stems
+    has_piano = "piano" in active_stems
+    has_guitar = "guitar" in active_stems
+
+    if has_other and has_piano:
+        # Solo/melodic `other` leads on Upper (right); chordal `piano` accompanies on Lower (left)
+        kb_assign["other"] = "right"
+        if has_guitar:
+            # Keep the stronger accompaniment on `left`; tag secondary as `left_layer`
+            if stem_stats["piano"]["rms_dbfs"] >= stem_stats["guitar"]["rms_dbfs"]:
+                kb_assign["piano"] = "left"
+                kb_assign["guitar"] = "left_layer"
+            else:
+                kb_assign["guitar"] = "left"
+                kb_assign["piano"] = "left_layer"
+        else:
+            kb_assign["piano"] = "left"
+    elif has_other:
+        kb_assign["other"] = "right"
+        if has_guitar:
+            kb_assign["guitar"] = "left"
+    elif has_piano:
+        kb_assign["piano"] = "right"
+        if has_guitar:
+            kb_assign["guitar"] = "left"
+    elif has_guitar:
+        kb_assign["guitar"] = "left"
+
+    return kb_assign
+
+
+def run_inference(song, ckpt_path=None, report_prefix="v8",
+                  clap_verify_other=True, polish=True, polish_evals=8,
+                  cross_bleed_gate=True):
     import teacher_loop as tl
+    ckpt_path = ckpt_path or resolve_default_checkpoint()
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     feat_mean = ckpt["feat_mean"]
     feat_std = ckpt["feat_std"]
@@ -62,11 +201,13 @@ def run_inference(song, ckpt_path=DEFAULT_CKPT, report_prefix="phase12",
     use_clap = bool(ckpt.get("use_clap", False))
     in_dim = int(ckpt.get("in_dim", sm.FUSED_IN_DIM if use_clap else sm.LEGACY_IN_DIM))
     dropout = float(ckpt.get("dropout", 0.25 if use_clap else 0.15))
+    residual_params = bool(ckpt.get("residual_params", False))
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = sm.VoiceConfigStudent(
         in_dim=in_dim, n_seeds=len(seed_vocab), n_params=len(ckpt["param_names"]),
         hidden=int(ckpt.get("hidden", 384)), use_clap=use_clap, dropout=dropout,
+        residual_params=residual_params, seed_vocab=seed_vocab,
     ).to(device)
     model.load_state_dict(ckpt["model_state"])
     model.eval()
@@ -81,18 +222,18 @@ def run_inference(song, ckpt_path=DEFAULT_CKPT, report_prefix="phase12",
     if os.path.isdir(sub_base):
         for item in os.listdir(sub_base):
             p = os.path.join(sub_base, item)
-            if os.path.isdir(p) and item not in ("phase13",):
+            if os.path.isdir(p) and item not in ("phase13", "v7", "v8"):
                 shutil.rmtree(p, ignore_errors=True)
     os.makedirs(sub_base, exist_ok=True)
 
     stem_inventory = []
     results = []
     assigned_keyboards = set()
-    kb_role_map = {"bass": "pedal", "guitar": "left", "piano": "right", "other": "right"}
 
-    # Check vocals for vocal-pop Right-Hand Piano prior
+    # 1. Scan vocals + all 4 instrument stems first (song-level view)
     vocals_path = _find_stem(stem_dir, "vocals")
     vocals_active = False
+    v_rms, v_loud = -90.0, 0.0
     if vocals_path:
         v_rms, v_loud = _stem_activity(vocals_path)
         vocals_active = v_rms > -30.0
@@ -104,12 +245,25 @@ def run_inference(song, ckpt_path=DEFAULT_CKPT, report_prefix="phase12",
             "keyboard": "right (prior->piano)" if vocals_active else "-",
         })
 
+    stem_paths = {}
+    stem_stats = {}
     for stem in ("guitar", "piano", "bass", "other"):
         src_path = _find_stem(stem_dir, stem)
         if not src_path:
             continue
-
         rms_db, loud_pct = _stem_activity(src_path)
+        stem_paths[stem] = src_path
+        stem_stats[stem] = {"rms_dbfs": rms_db, "loud_active_pct": loud_pct}
+
+    # 2. Cross-stem Demucs residual bleed gate
+    bleed_map = detect_cross_stem_bleed(stem_paths, stem_stats) if cross_bleed_gate else {}
+
+    active_stems = []
+    for stem in ("guitar", "piano", "bass", "other"):
+        if stem not in stem_stats:
+            continue
+        rms_db = stem_stats[stem]["rms_dbfs"]
+        loud_pct = stem_stats[stem]["loud_active_pct"]
         if rms_db < -45.0:
             stem_inventory.append({
                 "stem": stem, "rms_dbfs": rms_db, "loud_active_pct": loud_pct,
@@ -122,8 +276,24 @@ def run_inference(song, ckpt_path=DEFAULT_CKPT, report_prefix="phase12",
                 "status": "skipped_residue", "keyboard": "-",
             })
             continue
+        if stem in bleed_map:
+            stem_inventory.append({
+                "stem": stem, "rms_dbfs": rms_db, "loud_active_pct": loud_pct,
+                "status": f"skipped_cross_bleed ({bleed_map[stem]})", "keyboard": "-",
+            })
+            continue
+        active_stems.append(stem)
 
-        kb = kb_role_map.get(stem, "right")
+    # 3. Song-level unique 3-keyboard assignment
+    kb_assign = assign_song_keyboards(active_stems, stem_stats)
+    # Solo guitar fallback: if only guitar is active and vocals are inactive, allow right-hand assignment?
+    # Keep guitar kb_oh as "left" for model input compatibility, while recording assigned manual cleanly.
+
+    for stem in active_stems:
+        rms_db = stem_stats[stem]["rms_dbfs"]
+        loud_pct = stem_stats[stem]["loud_active_pct"]
+        kb = kb_assign[stem]
+        kb_model = "left" if kb == "left_layer" else kb
         assigned_keyboards.add(kb)
         stem_inventory.append({
             "stem": stem, "rms_dbfs": rms_db, "loud_active_pct": loud_pct,
@@ -146,9 +316,9 @@ def run_inference(song, ckpt_path=DEFAULT_CKPT, report_prefix="phase12",
             c_emb = clap_scorer.audio_embedding(cleaned_wav)
             if c_emb is None:
                 c_emb = np.zeros(sm.CLAP_DIM, dtype=np.float32)
-            x_in = np.concatenate([x_norm, c_emb, sm.KB_TO_OH[kb]]).astype(np.float32)
+            x_in = np.concatenate([x_norm, c_emb, sm.KB_TO_OH[kb_model]]).astype(np.float32)
         else:
-            x_in = np.concatenate([x_norm, sm.KB_TO_OH[kb]]).astype(np.float32)
+            x_in = np.concatenate([x_norm, sm.KB_TO_OH[kb_model]]).astype(np.float32)
         with torch.no_grad():
             xt = torch.from_numpy(x_in).unsqueeze(0).to(device)
             s_log, p_pred = model(xt)
@@ -156,7 +326,7 @@ def run_inference(song, ckpt_path=DEFAULT_CKPT, report_prefix="phase12",
             p_vec = p_pred.squeeze(0).cpu().numpy()
         infer_ms = round((time.perf_counter() - t_inf0) * 1000.0, 1)
 
-        allowed = set(sm.allowed_seeds_for_stem(stem))
+        allowed = set(sm.allowed_seeds_for_stem(stem, seed_vocab=seed_vocab))
         masked_probs = np.array([
             float(probs[i]) if seed_vocab[i] in allowed else 0.0
             for i in range(len(seed_vocab))
@@ -177,10 +347,8 @@ def run_inference(song, ckpt_path=DEFAULT_CKPT, report_prefix="phase12",
         if clap_verify_other and stem == "other" and len(allowed) > 1:
             try:
                 reg = json.load(open(vcs.SEED_REGISTRY_PATH, encoding="utf-8"))
-                # Evaluate top-3 Student candidates + any high-prior melodic seeds
                 cand_seeds = [x["seed"] for x in top3 if x["seed"] in reg]
-                # Also ensure top CLAP zero-shot or melodic seeds aren't missed if Student is uncertain
-                for extra in ("violin", "flute", "saxophone", "strings_ensemble", "piano", "electric_piano", "acoustic_guitar"):
+                for extra in seed_vocab:
                     if extra in allowed and extra in reg and extra not in cand_seeds:
                         cand_seeds.append(extra)
                 v_dir = os.path.join(out_sub, "_clap_verify")
@@ -195,7 +363,7 @@ def run_inference(song, ckpt_path=DEFAULT_CKPT, report_prefix="phase12",
                     cfg0["sfz"]["ampeg_release"] = info["default_release"]
                     cfg0["sfz"]["lfo_vibrato_cents"] = 0.0
                     b0 = vcs.compile_and_render(
-                        song, kb, stem, cfg0, os.path.join(v_dir, cs_name), cached_clean_wav=cleaned_wav
+                        song, kb_model, stem, cfg0, os.path.join(v_dir, cs_name), cached_clean_wav=cleaned_wav
                     )
                     m0 = pe.evaluate_pair(
                         cleaned_wav, b0["audition_wav"],
@@ -203,7 +371,7 @@ def run_inference(song, ckpt_path=DEFAULT_CKPT, report_prefix="phase12",
                     )
                     c_sim = float(m0["clap_sim"]) if m0.get("clap_sim") is not None else 0.0
                     s_prob = float(masked_probs[seed_vocab.index(cs_name)])
-                    comb = 0.70 * c_sim + 0.30 * s_prob
+                    comb = 0.65 * c_sim + 0.35 * s_prob
                     if not m0["clipping"] and comb > best_sc:
                         best_sc = comb
                         best_s = cs_name
@@ -214,41 +382,37 @@ def run_inference(song, ckpt_path=DEFAULT_CKPT, report_prefix="phase12",
             except Exception:
                 pass
 
+        # Re-evaluate param head conditioned on final chosen seed when residual_params or seed changed
+        if residual_params and pred_seed != top3[0]["seed"]:
+            with torch.no_grad():
+                xt = torch.from_numpy(x_in).unsqueeze(0).to(device)
+                forced_idx = torch.tensor([seed_vocab.index(pred_seed)], dtype=torch.long, device=device)
+                _, p_pred_forced = model(xt, seed_idx=forced_idx)
+                p_vec = p_pred_forced.squeeze(0).cpu().numpy()
+
         voice_cfg = sm.decode_params(p_vec, pred_seed)
         build = vcs.compile_and_render(
-            song, kb, stem, voice_cfg, out_sub, cached_clean_wav=cleaned_wav
+            song, kb_model, stem, voice_cfg, out_sub, cached_clean_wav=cleaned_wav
         )
         eval_m = pe.evaluate_pair(
             cleaned_wav, build["audition_wav"],
             aligned_phrase=True, apply_eval_reverb=True, use_clap=True, seed_instrument=pred_seed,
         )
 
-        # Optional fast 2-pass analytical auto-EQ polish (zero API cost)
+        # Upgraded prior-regularized trust-region local DSP polish (zero API cost)
+        polish_info = None
         if polish:
-            best_b, best_m = build, eval_m
-            cur_cfg, cur_m = build["config"], eval_m
-            p_dir = os.path.join(out_sub, "_polish")
-            for p_i in range(2):
-                cand_cfg = tl._analytical_auto_eq(cur_cfg, cur_m)
-                b_p = vcs.compile_and_render(
-                    song, kb, stem, cand_cfg, os.path.join(p_dir, f"p{p_i}"),
-                    cached_clean_wav=cleaned_wav, cached_events=build.get("events"),
-                )
-                m_p = pe.evaluate_pair(
-                    cleaned_wav, b_p["audition_wav"],
-                    aligned_phrase=True, apply_eval_reverb=True, use_clap=True, seed_instrument=pred_seed,
-                )
-                cur_cfg, cur_m = b_p["config"], m_p
-                if not m_p["clipping"] and float(m_p["local_score"]) > float(best_m["local_score"]):
-                    best_b, best_m = b_p, m_p
-            if best_b is not build:
-                # Copy polished SFZ & audition WAV to main out_sub
-                shutil.copy2(best_b["sfz_path"], build["sfz_path"])
-                shutil.copy2(best_b["audition_wav"], build["audition_wav"])
-                build["config"] = best_b["config"]
-                build["render_info"] = best_b["render_info"]
-                eval_m = best_m
-            shutil.rmtree(p_dir, ignore_errors=True)
+            p_b, p_m, polish_info = tl.trust_region_polish(
+                song, kb_model, stem, build["config"], cleaned_wav, out_sub,
+                cached_events=build.get("events"), max_evals=polish_evals, prior_weight=3.0,
+            )
+            if p_b["sfz_path"] != build["sfz_path"] and os.path.isfile(p_b["sfz_path"]):
+                shutil.copy2(p_b["sfz_path"], build["sfz_path"])
+                shutil.copy2(p_b["audition_wav"], build["audition_wav"])
+                build["config"] = p_b["config"]
+                build["render_info"] = p_b["render_info"]
+                eval_m = p_m
+            shutil.rmtree(os.path.join(out_sub, "_tr_polish"), ignore_errors=True)
 
         results.append({
             "stem": stem,
@@ -264,6 +428,7 @@ def run_inference(song, ckpt_path=DEFAULT_CKPT, report_prefix="phase12",
             "audition_wav": build["audition_wav"],
             "render_info": build["render_info"],
             "perceptual_eval": eval_m,
+            "polish_info": polish_info,
         })
 
     # Vocal-Pop Right-Hand Prior: if right hand has no usable melodic stem & vocals are active -> Piano
@@ -297,6 +462,7 @@ def run_inference(song, ckpt_path=DEFAULT_CKPT, report_prefix="phase12",
             "audition_wav": build["audition_wav"],
             "render_info": build["render_info"],
             "perceptual_eval": None,
+            "polish_info": None,
         })
 
     train_metrics = {}
@@ -322,13 +488,14 @@ def run_inference(song, ckpt_path=DEFAULT_CKPT, report_prefix="phase12",
         json.dump(payload, f, ensure_ascii=False, indent=2)
 
     lines = [
-        f"# Phase 1.2 Student Model Report — {song}",
+        f"# Student Model Report ({report_prefix}) — {song}",
         "",
         f"- **Checkpoint:** `{os.path.abspath(ckpt_path)}`",
-        f"- **Val Seed Accuracy:** {train_metrics.get('val_seed_acc_pct', '-')}% | **Val Loss:** {train_metrics.get('val_loss', '-')}",
+        f"- **Held-out Real Val Seed Acc:** {train_metrics.get('post_real_val_seed_acc_pct', train_metrics.get('val_seed_acc_pct', '-'))}% | "
+        f"**Real Val Param MAE:** {train_metrics.get('post_real_val_param_mae_norm', train_metrics.get('val_param_mae_norm', '-'))}",
         f"- **Report JSON:** `{os.path.abspath(report_json_path)}`",
         "",
-        "## 1. Stem Inventory & Usability Gate",
+        "## 1. Stem Inventory & Cross-Stem Bleed Gate",
         "",
         "| Stem | Raw RMS (dBFS) | Active > -30 dBFS | Status | Assigned Keyboard |",
         "| --- | --- | --- | --- | --- |",
@@ -343,19 +510,26 @@ def run_inference(song, ckpt_path=DEFAULT_CKPT, report_prefix="phase12",
         "",
         "## 2. 1-Shot Keyboard Routing & Audio Quality (Zero API Calls)",
         "",
-        "| KB | Source Stem | Routing / Seed (Top-3) | Cutoff (Hz) | EQ (110/750/4k dB) | Local Score | Peak / RMS | Audition WAV |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| KB | Source Stem | Routing / Seed (Top-3) | Cutoff (Hz) | EQ (dB) | Local Score (Polish) | CLAP | Peak / RMS | Audition WAV |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for r in results:
         t3 = ", ".join(f"{x['seed']} ({x['prob']*100:.0f}%)" for x in r["top3_seeds"])
         sfz_c = r["voice_config"]["sfz"]
         eq_s = f"{sfz_c['eq1_db']:+.1f}/{sfz_c['eq2_db']:+.1f}/{sfz_c['eq3_db']:+.1f}"
         em = r["perceptual_eval"]
-        score_s = f"{em['local_score']} (LTAS {em['ltas_mae_db']} dB)" if em else "prior (vocal melody -> piano)"
+        pi = r.get("polish_info")
+        if em:
+            p_tag = f" ({pi['before_local_score']}->{pi['after_local_score']})" if pi else ""
+            score_s = f"{em['local_score']}{p_tag} / LTAS {em['ltas_mae_db']}dB"
+            clap_s = f"{em['clap_sim']:.3f}" if em.get("clap_sim") is not None else "-"
+        else:
+            score_s = "prior (vocal melody -> piano)"
+            clap_s = "-"
         ri = r["render_info"]
         lines.append(
             f"| {r['keyboard']} | {r['stem']} | {t3} | {sfz_c['cutoff_hz']:.0f} | {eq_s} | "
-            f"{score_s} | {ri['peak_dbfs']} / {ri['rms_dbfs']} dBFS | `{r['audition_wav']}` |"
+            f"{score_s} | {clap_s} | {ri['peak_dbfs']} / {ri['rms_dbfs']} dBFS | `{r['audition_wav']}` |"
         )
 
     lines += ["", "## 3. Generated Files", ""]
@@ -372,13 +546,17 @@ def run_inference(song, ckpt_path=DEFAULT_CKPT, report_prefix="phase12",
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Run Student Model inference and generate report.")
     ap.add_argument("--song", required=True)
-    ap.add_argument("--checkpoint", default=DEFAULT_CKPT)
-    ap.add_argument("--report-prefix", default="phase12")
+    ap.add_argument("--checkpoint", default=None)
+    ap.add_argument("--report-prefix", default="v8")
     ap.add_argument("--no-clap-verify", action="store_true")
     ap.add_argument("--no-polish", action="store_true")
+    ap.add_argument("--polish-evals", type=int, default=8)
+    ap.add_argument("--no-bleed-gate", action="store_true")
     args = ap.parse_args()
     run_inference(
         args.song, args.checkpoint, report_prefix=args.report_prefix,
         clap_verify_other=(not args.no_clap_verify),
         polish=(not args.no_polish),
+        polish_evals=args.polish_evals,
+        cross_bleed_gate=(not args.no_bleed_gate),
     )

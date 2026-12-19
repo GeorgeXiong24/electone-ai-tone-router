@@ -106,7 +106,9 @@ def _prepare_one(song, kb, stem, seed, out_dir, no_local_opt=False, warmstart_pr
     t0 = time.perf_counter()
     slug = tone_paths.song_slug(song)
     kb_ascii = tone_paths.ascii_keyboard(vcs._KB_MAP.get(kb, kb))
-    run_root = os.path.join(_cache_env.WORKSPACE, "ai_trainer", "runs_v7", slug, f"{kb_ascii}_{stem}")
+    is_v8 = ("v8" in os.path.basename(os.path.normpath(out_dir)).lower())
+    run_folder = "runs_v8" if is_v8 else "runs_v7"
+    run_root = os.path.join(_cache_env.WORKSPACE, "ai_trainer", run_folder, slug, f"{kb_ascii}_{stem}")
     os.makedirs(run_root, exist_ok=True)
 
     cleaned_wav = _find_cached_cleaned_wav(song, stem)
@@ -146,7 +148,7 @@ def _prepare_one(song, kb, stem, seed, out_dir, no_local_opt=False, warmstart_pr
         "slug": slug,
         "keyboard": kb,
         "stem": stem,
-        "protocol": "deep_v7_gemini_audio",
+        "protocol": "deep_v8_gemini_audio" if is_v8 else "deep_v7_gemini_audio",
         "teacher": "antigravity_gemini_multimodal_audio",
         "run_root": os.path.abspath(run_root),
         "traj_root": os.path.abspath(out_dir),

@@ -20,7 +20,8 @@ METRICS_PATH = os.path.join(MODEL_DIR, "student_phase12_metrics.json")
 
 
 def main(epochs=180, batch_size=64, lr=1.5e-3, npz_path=NPZ_PATH,
-         out_ckpt=CKPT_PATH, metrics_out=METRICS_PATH, weight_decay=1e-2):
+         out_ckpt=CKPT_PATH, metrics_out=METRICS_PATH, weight_decay=1e-2,
+         residual_params=False):
     t0 = time.perf_counter()
     os.makedirs(os.path.dirname(os.path.abspath(out_ckpt)), exist_ok=True)
     data = np.load(npz_path)
@@ -63,12 +64,13 @@ def main(epochs=180, batch_size=64, lr=1.5e-3, npz_path=NPZ_PATH,
 
     in_dim = sm.FUSED_IN_DIM if use_clap else sm.LEGACY_IN_DIM
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Training VoiceConfigStudent on {device} | use_clap={use_clap} in_dim={in_dim} train={len(X_tr)} val={len(X_va)}", flush=True)
+    print(f"Training VoiceConfigStudent on {device} | use_clap={use_clap} residual_params={residual_params} in_dim={in_dim} n_seeds={len(sm.SEED_VOCAB)} train={len(X_tr)} val={len(X_va)}", flush=True)
 
     torch.manual_seed(42)
     model = sm.VoiceConfigStudent(
         in_dim=in_dim, n_seeds=len(sm.SEED_VOCAB), n_params=len(sm.PARAM_NAMES),
         use_clap=use_clap, dropout=0.25 if use_clap else 0.15,
+        residual_params=residual_params, seed_vocab=sm.SEED_VOCAB,
     ).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
@@ -96,7 +98,7 @@ def main(epochs=180, batch_size=64, lr=1.5e-3, npz_path=NPZ_PATH,
                 ) * 0.02
                 bx = bx + noise
             opt.zero_grad()
-            s_log, p_pred = model(bx)
+            s_log, p_pred = model(bx, seed_idx=bys if residual_params else None)
             loss = ce_loss(s_log, bys) + 2.0 * reg_loss(p_pred, byp)
             loss.backward()
             opt.step()
@@ -146,6 +148,7 @@ def main(epochs=180, batch_size=64, lr=1.5e-3, npz_path=NPZ_PATH,
         "param_names": sm.PARAM_NAMES,
         "hidden": 384,
         "use_clap": use_clap,
+        "residual_params": residual_params,
         "in_dim": in_dim,
         "dropout": 0.25 if use_clap else 0.15,
         "stats": best_stats,
@@ -154,6 +157,8 @@ def main(epochs=180, batch_size=64, lr=1.5e-3, npz_path=NPZ_PATH,
     metrics = {
         "device": str(device),
         "use_clap": use_clap,
+        "residual_params": residual_params,
+        "n_seeds": len(sm.SEED_VOCAB),
         "in_dim": in_dim,
         "n_train": int(len(X_tr)),
         "n_val": int(len(X_va)),
@@ -174,5 +179,7 @@ if __name__ == "__main__":
     ap.add_argument("--metrics-out", default=METRICS_PATH)
     ap.add_argument("--epochs", type=int, default=180)
     ap.add_argument("--lr", type=float, default=1.5e-3)
+    ap.add_argument("--residual-params", action="store_true")
     args = ap.parse_args()
-    main(epochs=args.epochs, lr=args.lr, npz_path=args.npz, out_ckpt=args.out_ckpt, metrics_out=args.metrics_out)
+    main(epochs=args.epochs, lr=args.lr, npz_path=args.npz, out_ckpt=args.out_ckpt,
+         metrics_out=args.metrics_out, residual_params=args.residual_params)

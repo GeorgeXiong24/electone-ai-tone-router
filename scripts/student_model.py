@@ -18,6 +18,9 @@ SEED_VOCAB = [
     "strings_ensemble",
     "flute",
     "saxophone",
+    "electric_guitar",
+    "trumpet",
+    "organ",
 ]
 SEED_TO_IDX = {s: i for i, s in enumerate(SEED_VOCAB)}
 
@@ -49,15 +52,17 @@ PARAM_NAMES = [
 _LOG_PARAMS = {"cutoff_hz", "hpf_hz", "eq1_freq", "eq2_freq", "eq3_freq"}
 
 
-def allowed_seeds_for_stem(stem):
+def allowed_seeds_for_stem(stem, seed_vocab=None):
     """Return stem-constrained candidate seeds."""
+    vocab = list(seed_vocab) if seed_vocab is not None else list(SEED_VOCAB)
+    vset = set(vocab)
     if stem == "bass":
-        return ["bass"]
+        return [s for s in ("bass",) if s in vset]
     if stem == "guitar":
-        return ["acoustic_guitar"]
+        return [s for s in ("acoustic_guitar", "electric_guitar") if s in vset]
     if stem == "piano":
-        return ["piano", "electric_piano"]
-    return [s for s in SEED_VOCAB if s != "bass"]
+        return [s for s in ("piano", "electric_piano", "organ") if s in vset]
+    return [s for s in vocab if s != "bass"]
 
 
 def _effective_bounds(param_name, seed_name):
@@ -65,16 +70,20 @@ def _effective_bounds(param_name, seed_name):
     if param_name == "cutoff_hz":
         if seed_name in ("violin", "strings_ensemble", "flute"):
             lo = max(lo, 4500.0)
+        elif seed_name == "trumpet":
+            lo = max(lo, 3500.0)
         elif seed_name == "electric_piano":
             lo = max(lo, 1400.0)
         elif seed_name in ("piano", "acoustic_guitar", "saxophone"):
             lo = max(lo, 3000.0)
+        elif seed_name in ("electric_guitar", "organ"):
+            lo = max(lo, 2400.0)
         else:
             lo = max(lo, 1500.0)
     elif param_name in ("eq1_db", "eq2_db", "eq3_db"):
         lo = -9.0
         hi = 12.0 if (seed_name == "electric_piano" and param_name == "eq3_db") else 9.0
-        if seed_name in ("violin", "strings_ensemble", "flute"):
+        if seed_name in ("violin", "strings_ensemble", "flute", "trumpet"):
             if param_name == "eq3_db":
                 lo = -6.0
             elif param_name == "eq1_db":
@@ -95,6 +104,23 @@ def encode_params(sfz_cfg, seed_name):
             norm = (val - lo) / max(1e-6, (hi - lo))
         out[i] = float(np.clip(norm, 0.0, 1.0))
     return out
+
+
+def default_param_vec(seed_name):
+    """Return the normalized [0, 1]^12 parameter vector for a seed's neutral default SFZ config."""
+    import json
+    sfz_cfg = dict(vcs.DEFAULT_CONFIG["sfz"])
+    if os.path.isfile(vcs.SEED_REGISTRY_PATH):
+        try:
+            reg = json.load(open(vcs.SEED_REGISTRY_PATH, encoding="utf-8"))
+            info = reg.get(seed_name)
+            if info:
+                sfz_cfg["cutoff_hz"] = float(info.get("default_cutoff_hz", sfz_cfg["cutoff_hz"]))
+                sfz_cfg["ampeg_attack"] = float(info.get("default_attack", sfz_cfg["ampeg_attack"]))
+                sfz_cfg["ampeg_release"] = float(info.get("default_release", sfz_cfg["ampeg_release"]))
+        except Exception:
+            pass
+    return encode_params(sfz_cfg, seed_name)
 
 
 def decode_params(vec_01, seed_name):
@@ -151,10 +177,13 @@ class VoiceConfigStudent(nn.Module):
     """
 
     def __init__(self, in_dim=87, n_seeds=len(SEED_VOCAB), n_params=len(PARAM_NAMES),
-                 hidden=384, use_clap=False, dropout=0.20):
+                 hidden=384, use_clap=False, dropout=0.20,
+                 residual_params=False, seed_vocab=None):
         super().__init__()
         self.use_clap = bool(use_clap or in_dim == FUSED_IN_DIM)
         self.in_dim = FUSED_IN_DIM if self.use_clap else in_dim
+        self.residual_params = bool(residual_params)
+        self.n_seeds = int(n_seeds)
         if self.use_clap:
             half = hidden // 2
             self.acoustic_stem = nn.Sequential(
@@ -187,8 +216,16 @@ class VoiceConfigStudent(nn.Module):
         self.norm = nn.LayerNorm(hidden)
         self.seed_head = nn.Linear(hidden, n_seeds)
         self.param_head = nn.Linear(hidden + n_seeds, n_params)
+        if self.residual_params:
+            vocab = list(seed_vocab) if seed_vocab is not None else list(SEED_VOCAB)[:n_seeds]
+            base_mat = np.stack([default_param_vec(s) for s in vocab], axis=0).astype(np.float32)
+            base_clip = np.clip(base_mat, 0.03, 0.97)
+            base_logits = np.log(base_clip / (1.0 - base_clip)).astype(np.float32)
+            self.register_buffer("seed_default_logits", torch.from_numpy(base_logits))
+            nn.init.normal_(self.param_head.weight, mean=0.0, std=0.01)
+            nn.init.zeros_(self.param_head.bias)
 
-    def forward(self, x):
+    def forward(self, x, seed_idx=None):
         if self.use_clap:
             # Layout: [acoustic(84), clap(512), kb_oh(3)]
             x_ac_kb = torch.cat([x[:, :ACOUSTIC_DIM], x[:, ACOUSTIC_DIM + CLAP_DIM:]], dim=-1)
@@ -198,6 +235,14 @@ class VoiceConfigStudent(nn.Module):
         else:
             h = self.norm(self.blocks(self.stem(x)))
         seed_logits = self.seed_head(h)
-        seed_probs = torch.softmax(seed_logits, dim=-1)
-        param_pred = torch.sigmoid(self.param_head(torch.cat([h, seed_probs], dim=-1)))
+        if seed_idx is not None:
+            seed_cond = torch.nn.functional.one_hot(seed_idx.long(), num_classes=self.n_seeds).float()
+        else:
+            seed_cond = torch.softmax(seed_logits, dim=-1)
+        delta_raw = self.param_head(torch.cat([h, seed_cond], dim=-1))
+        if self.residual_params:
+            base_logit = seed_cond @ self.seed_default_logits
+            param_pred = torch.sigmoid(base_logit + delta_raw)
+        else:
+            param_pred = torch.sigmoid(delta_raw)
         return seed_logits, param_pred

@@ -686,6 +686,72 @@ def build_song_instruments(song, only=""):
     return report
 
 
+def build_song_instruments_student(song, ckpt_path=None, only="", polish=True):
+    """Build per-keyboard SFZ instruments via the AI Student Model + Trust-Region DSP polish.
+
+    Exports Cantabile-ready .sfz files to workspace/tone/<slug>/<kb>/sfizz/<slug>.sfz
+    and updates manifest.json so build-cantabile.py loads them directly.
+    """
+    import shutil
+    import infer_student as ist
+
+    slug = tone_paths.song_slug(song)
+    inf = ist.run_inference(
+        song, ckpt_path=ckpt_path, report_prefix="production_student",
+        clap_verify_other=True, polish=polish,
+    )
+    kb_to_cn = {"right": "右手", "left": "左手", "pedal": "脚"}
+    want = (only or "").strip().lower()
+    alias = {"right": "右手", "左手": "左手", "left": "左手",
+             "pedal": "脚", "脚": "脚", "右手": "右手"}
+    target_cn = alias.get(want, want) if want else ""
+
+    report = {
+        "song": song,
+        "slug": slug,
+        "engine": "student",
+        "checkpoint": inf["checkpoint"],
+        "report_md": inf["report_md"],
+        "keyboards": {},
+    }
+
+    for r in inf.get("results", []):
+        kb_cn = kb_to_cn.get(r["keyboard"])
+        if not kb_cn:
+            continue
+        if target_cn and kb_cn != target_cn:
+            continue
+        src_sfz = r["sfz_path"]
+        if not src_sfz or not os.path.isfile(src_sfz):
+            continue
+        kb_dir = os.path.join(tc.WORKSPACE, "tone", slug,
+                              tone_paths.ascii_keyboard(kb_cn), "sfizz")
+        os.makedirs(kb_dir, exist_ok=True)
+        dst_sfz = os.path.join(kb_dir, f"{slug}.sfz")
+        shutil.copy2(src_sfz, dst_sfz)
+        report["keyboards"][kb_cn] = {
+            "sfz": dst_sfz,
+            "voice": f"student_sfz:{r['predicted_seed']}",
+            "seed_instrument": r["predicted_seed"],
+            "source_stem": r["stem"],
+            "routing_reason": r["routing_reason"],
+            "audition_wav": r["audition_wav"],
+            "perceptual_eval": r.get("perceptual_eval"),
+            "polish_info": r.get("polish_info"),
+            "samples_mb": 0.0,
+        }
+
+    try:
+        report["manifests"] = write_manifests(song, report, partial=bool(target_cn))
+    except Exception as exc:      # noqa: BLE001
+        report["manifests"] = {"error": str(exc)}
+
+    ok, budget = db.check_song_budget(song)
+    report["disk_budget"] = budget
+    report["ok"] = ok
+    return report
+
+
 def _apply_match_eq(y, sr, eq_db):
     """Apply a smooth, unity-partitioned Match EQ (3-band or 8-octave-band)."""
     eq_arr = np.asarray(eq_db, dtype=np.float64)
@@ -843,6 +909,12 @@ def main():
                     help="render a synth preset (Engine B/C) from this stem")
     ap.add_argument("--synth-engine", default="vital",
                     help="vital | surge_string | surge_wavetable")
+    ap.add_argument("--engine", default="legacy", choices=("legacy", "student"),
+                    help="legacy (Phase 0 rules) | student (AI Student + Trust-Region DSP)")
+    ap.add_argument("--student-ckpt", default="",
+                    help="optional Student checkpoint path when --engine student")
+    ap.add_argument("--no-polish", action="store_true",
+                    help="disable trust-region DSP polish in --engine student mode")
     args = ap.parse_args()
 
     # --- plan only: the DSH `tone_plan_registration` tool ----------------
@@ -903,7 +975,14 @@ def main():
         print(json.dumps(detail, ensure_ascii=False, indent=2))
         return
 
-    if args.sfz_only:
+    if args.engine == "student":
+        report = build_song_instruments_student(
+            args.song,
+            ckpt_path=args.student_ckpt or None,
+            only=args.keyboard,
+            polish=(not args.no_polish),
+        )
+    elif args.sfz_only:
         report = build_song_instruments(args.song, only=args.keyboard)
     else:
         report = build_song(args.song, out_root=args.out or None,

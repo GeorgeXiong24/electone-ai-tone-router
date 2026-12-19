@@ -87,3 +87,23 @@ npm-debug.log*
 .idea/
 
 training-improvement.md
+
+# Local Three.js promo video workspace (plan, source, cache, rendered videos)
+video/
+
+# Additional video, uncompressed audio, archive, and local scratch artifacts
+*.mp4
+*.mov
+*.mkv
+*.webm
+*.aif
+*.aiff
+*.zip
+*.7z
+*.rar
+*.tar.gz
+.cache/
+scripts/_tmp_*.py
+scripts/_eval_*.py
+
+

@@ -100,7 +100,7 @@ def load_real_trajectories(feat_mean, feat_std, traj_dirs, use_clap=False, manif
                 skipped_low_q += 1
                 continue
             is_verified = (m_entry.get("status") == "verified" and m_entry.get("seed") == seed_name)
-            is_gemini_v7 = (d.get("protocol") == "deep_v7_gemini_audio")
+            is_gemini_v7 = d.get("protocol") in ("deep_v7_gemini_audio", "deep_v8_gemini_audio")
             best_ms = float(d.get("best_match_score", 0.0))
             best_ls = float(d.get("best_local_score", 0.0))
             best_clap = float(win_entry.get("local_metrics", {}).get("clap_sim") or 0.0)
@@ -148,7 +148,7 @@ def load_real_trajectories(feat_mean, feat_std, traj_dirs, use_clap=False, manif
     n_gemini = 0
     for key in keys:
         d = primary_docs[key][1]
-        is_gemini_v7 = (d.get("protocol") == "deep_v7_gemini_audio")
+        is_gemini_v7 = d.get("protocol") in ("deep_v7_gemini_audio", "deep_v8_gemini_audio")
         if is_gemini_v7:
             n_gemini += 1
         traj = d["trajectory"]
@@ -260,6 +260,7 @@ def main(base_ckpt=CKPT_12, out_ckpt=CKPT_13, metrics_out=METRICS_13,
     seed_vocab = ckpt["seed_vocab"]
     hidden = int(ckpt.get("hidden", 384))
     use_clap = bool(ckpt.get("use_clap", False))
+    residual_params = bool(ckpt.get("residual_params", False))
     dropout = float(ckpt.get("dropout", 0.25 if use_clap else 0.15))
     in_dim = sm.FUSED_IN_DIM if use_clap else sm.LEGACY_IN_DIM
 
@@ -307,6 +308,7 @@ def main(base_ckpt=CKPT_12, out_ckpt=CKPT_13, metrics_out=METRICS_13,
     model = sm.VoiceConfigStudent(
         in_dim=in_dim, n_seeds=len(seed_vocab), n_params=len(sm.PARAM_NAMES),
         hidden=hidden, use_clap=use_clap, dropout=dropout,
+        residual_params=residual_params, seed_vocab=seed_vocab,
     ).to(device)
     model.load_state_dict(ckpt["model_state"])
 
@@ -356,7 +358,18 @@ def main(base_ckpt=CKPT_12, out_ckpt=CKPT_13, metrics_out=METRICS_13,
         else:
             pre_rval_acc, pre_rval_mae = 0.0, pre_real_mae
 
-    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+    # Anchor base checkpoint weights for L2-SP regularization so distillation preserves 85%+ CLAP generalization
+    base_params_snap = {k: v.detach().clone().to(device) for k, v in model.named_parameters()}
+    slow_params, fast_params = [], []
+    for name, p in model.named_parameters():
+        if name.startswith("clap_stem.") or name.startswith("seed_head."):
+            slow_params.append(p)
+        else:
+            fast_params.append(p)
+    opt = torch.optim.AdamW([
+        {"params": slow_params, "lr": lr * 0.20, "weight_decay": weight_decay * 2.0},
+        {"params": fast_params, "lr": lr, "weight_decay": weight_decay},
+    ])
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
     syn_loader = DataLoader(TensorDataset(X_syn_tr, ys_syn_tr, yp_syn_tr), batch_size=64, shuffle=True)
 
@@ -364,7 +377,13 @@ def main(base_ckpt=CKPT_12, out_ckpt=CKPT_13, metrics_out=METRICS_13,
     best_state = None
     best_stats = {}
     n_real = len(X_r)
-    real_bs = min(24, n_real)
+    real_bs = min(32, n_real)
+
+    # Inverse-sqrt class-balanced sampling probabilities so scarce & new seeds get fair representation
+    cls_counts = np.bincount(real["tr_ys"], minlength=len(seed_vocab)).astype(np.float64)
+    sample_probs = np.array([1.0 / np.sqrt(max(1.0, cls_counts[c])) for c in real["tr_ys"]], dtype=np.float64)
+    sample_probs /= sample_probs.sum()
+    sample_probs_t = torch.from_numpy(sample_probs.astype(np.float32)).to(device)
 
     def _jitter(x_t, ac_std=0.06, clap_std=0.025):
         noise = torch.zeros_like(x_t)
@@ -380,12 +399,12 @@ def main(base_ckpt=CKPT_12, out_ckpt=CKPT_13, metrics_out=METRICS_13,
         for bx, bys, byp in syn_loader:
             bx, bys, byp = bx.to(device), bys.to(device), byp.to(device)
             opt.zero_grad()
-            s_log, p_pred = model(_jitter(bx, ac_std=0.04, clap_std=0.015))
+            s_log, p_pred = model(_jitter(bx, ac_std=0.04, clap_std=0.015), seed_idx=bys if residual_params else None)
             loss_syn = ce_loss(s_log, bys) + 2.0 * reg_loss(p_pred, byp)
 
-            # Balanced mini-batch of real trajectories with jitter (eliminates memorization)
-            r_idx = torch.randint(0, n_real, (real_bs,), device=device)
-            sr_log, pr_pred = model(_jitter(X_r[r_idx], ac_std=0.06, clap_std=0.025))
+            # Class-balanced mini-batch of real trajectories with jitter (eliminates memorization)
+            r_idx = torch.multinomial(sample_probs_t, real_bs, replacement=True)
+            sr_log, pr_pred = model(_jitter(X_r[r_idx], ac_std=0.06, clap_std=0.025), seed_idx=ys_r[r_idx] if residual_params else None)
             l_ce = ce_none(sr_log, ys_r[r_idx]) * smask_r[r_idx]
             l_reg = reg_none(pr_pred, yp_r[r_idx]).mean(dim=1)
             loss_real = torch.mean(w_r[r_idx] * (l_ce + 2.5 * l_reg))
@@ -405,7 +424,13 @@ def main(base_ckpt=CKPT_12, out_ckpt=CKPT_13, metrics_out=METRICS_13,
                 lose_logit = sp_log.gather(1, spl.unsqueeze(1)).squeeze(1)
                 loss_spref = torch.mean(torch.relu(1.5 - (win_logit - lose_logit)))
 
-            loss = 1.0 * loss_syn + 2.2 * loss_real + 0.8 * loss_pref + 1.0 * loss_spref
+            # L2-SP anchor toward pretrained base weights (prevents forgetting CLAP seed boundaries)
+            loss_sp = torch.tensor(0.0, device=device)
+            for name, p in model.named_parameters():
+                if name.startswith("clap_stem.") or name.startswith("seed_head."):
+                    loss_sp = loss_sp + torch.mean((p - base_params_snap[name]) ** 2)
+
+            loss = 1.2 * loss_syn + 1.8 * loss_real + 0.7 * loss_pref + 1.0 * loss_spref + 1.5 * loss_sp
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
             opt.step()
@@ -424,8 +449,8 @@ def main(base_ckpt=CKPT_12, out_ckpt=CKPT_13, metrics_out=METRICS_13,
                 v_idx = np.where(smask_rv > 0.5)[0]
                 rval_acc = float(v_correct[v_idx].mean() * 100.0) if len(v_idx) > 0 else float(v_correct.mean() * 100.0)
                 rval_mae = float(torch.abs(rvp - yp_rv).mean().item())
-                # Pure held-out validation selection (zero train leakage)
-                sel_metric = rval_mae - 0.12 * (rval_acc / 100.0)
+                # Pure held-out validation selection balancing seed accuracy and param MAE
+                sel_metric = rval_mae - 0.25 * (rval_acc / 100.0)
             else:
                 rval_acc, rval_mae = 0.0, real_mae
                 sel_metric = real_mae
@@ -470,6 +495,7 @@ def main(base_ckpt=CKPT_12, out_ckpt=CKPT_13, metrics_out=METRICS_13,
         "param_names": sm.PARAM_NAMES,
         "hidden": hidden,
         "use_clap": use_clap,
+        "residual_params": residual_params,
         "in_dim": in_dim,
         "dropout": dropout,
         "stats": best_stats,
@@ -478,6 +504,8 @@ def main(base_ckpt=CKPT_12, out_ckpt=CKPT_13, metrics_out=METRICS_13,
     metrics = {
         "device": str(device),
         "use_clap": use_clap,
+        "residual_params": residual_params,
+        "n_seeds": len(seed_vocab),
         "in_dim": in_dim,
         "base_ckpt": os.path.basename(base_ckpt),
         "n_trajectories": real["n_traj"],
