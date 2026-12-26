@@ -431,8 +431,42 @@ def _clamp_events_to_seed(events, seed_instrument):
     return [(s, d, int(np.clip(m, lo, hi)), v) for (s, d, m, v) in events]
 
 
+def _pick_cqt_chord_notes(spec, cqt_lo, max_notes=4):
+    """Pick clean polyphonic chord peaks from a full-clip CQT slice without octave-down collapse."""
+    if spec.max() <= 1e-8:
+        return []
+    db = 20.0 * np.log10(spec / (spec.max() + 1e-12) + 1e-12)
+    n_bins = len(db)
+    peaks = []
+    for bi in range(n_bins):
+        if db[bi] < -12.0:
+            continue
+        left = db[bi - 1] if bi > 0 else -120.0
+        right = db[bi + 1] if bi + 1 < n_bins else -120.0
+        if db[bi] >= left and db[bi] >= right:
+            peaks.append((float(db[bi]), int(cqt_lo + bi)))
+    peaks.sort(reverse=True)
+
+    accepted = []
+    for db_val, midi in peaks:
+        if any(abs(midi - a_m) <= 1 for _d, a_m in accepted):
+            continue
+        # Suppress 2nd (+12), 3rd (+19), and 4th (+24) harmonics of stronger fundamentals
+        if any((midi - a_m) in (12, 19, 24) and (a_db - db_val) > 2.5 for a_db, a_m in accepted):
+            continue
+        accepted.append((db_val, midi))
+        if len(accepted) >= max_notes:
+            break
+    return [m for _d, m in accepted]
+
+
 def _transcribe_stem_phrase(cleaned_wav, stem, seed_instrument, kb_cn="右手"):
-    """Transcribe the loudest 5s slice of a cleaned stem into a playable MIDI event list."""
+    """Transcribe the loudest 5s slice of a cleaned stem into a playable MIDI event list.
+
+    Uses full-clip CQT (single transform over the full 5s active window, eliminating
+    short-slice low-frequency smearing and octave-down collapse) for chordal seeds,
+    and `librosa.yin` for monophonic/bass lines.
+    """
     try:
         import librosa
         import perceptual_eval as pe
@@ -449,6 +483,23 @@ def _transcribe_stem_phrase(cleaned_wav, stem, seed_instrument, kb_cn="右手"):
 
         g_rms = float(np.sqrt(np.mean(y ** 2))) + 1e-12
         lo, hi = _SEED_MIDI_BOUNDS.get(seed_instrument, (36, 96))
+
+        # Compute full-clip CQT ONCE for chordal seeds (avoids short-slice n_fft warnings)
+        hop = 256
+        C_full = None
+        cqt_lo = lo
+        if seed_instrument in _CHORDAL_SEEDS and not is_bass:
+            # Keep full register up to MIDI 96 (C7) for keyboard/organ/strings seeds so high
+            # upper-register voices (e.g. organ stops / high flute-like partials) are never truncated;
+            # only cap acoustic_guitar at G5 (79) where upper harmonics can masquerade as frets.
+            cqt_hi = min(hi, 79) if seed_instrument == "acoustic_guitar" else hi
+            n_bins = int(cqt_hi - cqt_lo + 1)
+            if n_bins >= 12:
+                C_full = np.abs(librosa.cqt(
+                    y, sr=sr, fmin=float(librosa.midi_to_hz(cqt_lo)),
+                    n_bins=n_bins, bins_per_octave=12, hop_length=hop,
+                ))
+
         raw_events = []
         for idx in range(len(onsets)):
             t0 = float(onsets[idx])
@@ -470,9 +521,11 @@ def _transcribe_stem_phrase(cleaned_wav, stem, seed_instrument, kb_cn="右手"):
             vel = float(np.clip(0.45 + 0.45 * (seg_rms / (g_rms + 1e-8)), 0.45, 0.95))
 
             notes = []
-            if seed_instrument in _CHORDAL_SEEDS and stem != "bass":
-                cqt_hi = min(hi, 72) if seed_instrument == "acoustic_guitar" else hi
-                notes = _transcribe_polyphonic_cqt(seg, sr, lo, cqt_hi, max_notes=4)
+            if C_full is not None:
+                f0_c = max(0, int(round(t0 * sr / hop)))
+                f1_c = min(C_full.shape[1], max(f0_c + 1, int(round(t1 * sr / hop))))
+                spec = np.median(C_full[:, f0_c:f1_c], axis=1)
+                notes = _pick_cqt_chord_notes(spec, cqt_lo, max_notes=4)
             if not notes:
                 f0 = librosa.yin(seg, fmin=fmin, fmax=fmax, sr=sr, frame_length=flen)
                 voiced = f0[(f0 >= fmin * 1.05) & (f0 <= fmax * 0.95) & np.isfinite(f0)]

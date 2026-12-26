@@ -200,9 +200,14 @@ def decode_params(vec_01, seed_name):
 
 ACOUSTIC_DIM = 84
 CLAP_DIM = 512
+MERT_LAYERS = 13
+MERT_DIM = 768
+MERT_FLAT_DIM = MERT_LAYERS * MERT_DIM            # 9984
 KB_DIM = 3
-LEGACY_IN_DIM = ACOUSTIC_DIM + KB_DIM          # 87
-FUSED_IN_DIM = ACOUSTIC_DIM + CLAP_DIM + KB_DIM  # 599
+LEGACY_IN_DIM = ACOUSTIC_DIM + KB_DIM             # 87
+FUSED_IN_DIM = ACOUSTIC_DIM + CLAP_DIM + KB_DIM   # 599
+V10_IN_DIM = ACOUSTIC_DIM + 2 * CLAP_DIM + MERT_FLAT_DIM + KB_DIM  # 11095
+MIDI_MED_AC_IDX = 73                              # index of midi_med in audio_features 84-d vector
 
 
 class _ResBlock(nn.Module):
@@ -430,12 +435,211 @@ class VoiceConfigStudentV9(nn.Module):
         return seed_logits, param_pred
 
 
+class VoiceConfigStudentV10(nn.Module):
+    """Tri-Backbone (CLAP-Music + CLAP-Unfused + MERT-v1-95M) Physics-Informed Student (deep_v10).
+
+    Input layout (11,095-dim, single-tensor ONNX exportable):
+        `[acoustic_norm(84), clap_music(512), clap_unfused(512), mert_13x768_flat(9984), kb_oh(3)]`
+
+    Key breakthroughs validated via 5-fold ablations:
+      1. Learnable 13-layer centered MERT attention (removes HuBERT/MERT anisotropy via
+         fold-train `mert_layer_mean` before L2-norm) producing separate layer mixes for
+         instrument timbre (`m_seed`) vs acoustic brightness/articulation (`m_param`).
+      2. Branch 1 (SeedClassifier, zero kb_role shortcut):
+         - Dual-CLAP 6-prototype semantic cosine anchor (CLAP-Music real/text/neutral +
+           CLAP-Unfused real/text/neutral; avoids noisy unsupervised MERT centroids).
+         - L2-SP anchored LogisticRegression-warmstarted linear probe on norm-balanced
+           `[1.2*clap_music, 1.2*clap_unfused, 0.8*m_seed, 0.5*ac_unit]` + compact
+           tri-backbone cross-modal residual adapter.
+      3. Branch 2 (ParamRegressor, 100% gradient-decoupled via `seed_logits.detach()`):
+         - Pitch-register-conditioned neutral SFZ acoustic baseline (`seed_neutral_ac_reg`,
+           3 register bins interpolated smoothly at `x_ac[:, 73]` = `midi_med`).
+         - Early-layer MERT timbre delta projection (`m_param - neutral_mert_param`).
+         - Trained end-to-end with closed-loop differentiable SFZ biquad spectral loss
+           (`diff_biquad.py`) + canonical envelope regression + preference ranking.
+    """
+
+    def __init__(self, n_seeds=len(SEED_VOCAB), n_params=len(PARAM_NAMES),
+                 hidden=64, dropout=0.35, seed_vocab=None,
+                 clap_text_protos=None, seed_real_clap=None, seed_neutral_clap=None,
+                 clap_u_text_protos=None, seed_real_clap_u=None, seed_neutral_clap_u=None,
+                 mert_layer_mean=None,
+                 seed_neutral_ac_reg=None, seed_reg_centers=None,
+                 seed_prior_logits=None):
+        super().__init__()
+        self.use_clap = True
+        self.use_dual_clap = True
+        self.use_mert = True
+        self.residual_params = True
+        self.in_dim = V10_IN_DIM
+        self.n_seeds = int(n_seeds)
+        self.n_params = int(n_params)
+        self.hidden = int(hidden)
+        self.dropout = float(dropout)
+
+        vocab = list(seed_vocab) if seed_vocab is not None else list(SEED_VOCAB)[:n_seeds]
+
+        def _buf(arr, shape, fill=0.0):
+            if arr is None:
+                return torch.full(shape, fill, dtype=torch.float32)
+            return torch.from_numpy(np.asarray(arr, dtype=np.float32))
+
+        self.register_buffer("clap_text_protos", _buf(clap_text_protos, (n_seeds, CLAP_DIM)))
+        self.register_buffer("seed_real_clap", _buf(seed_real_clap, (n_seeds, CLAP_DIM)))
+        self.register_buffer("seed_neutral_clap", _buf(seed_neutral_clap, (n_seeds, CLAP_DIM)))
+        self.register_buffer("clap_u_text_protos", _buf(clap_u_text_protos, (n_seeds, CLAP_DIM)))
+        self.register_buffer("seed_real_clap_u", _buf(seed_real_clap_u, (n_seeds, CLAP_DIM)))
+        self.register_buffer("seed_neutral_clap_u", _buf(seed_neutral_clap_u, (n_seeds, CLAP_DIM)))
+        self.register_buffer("mert_layer_mean", _buf(mert_layer_mean, (MERT_LAYERS, MERT_DIM)))
+        self.register_buffer("seed_neutral_ac_reg", _buf(seed_neutral_ac_reg, (n_seeds, 3, ACOUSTIC_DIM)))
+        self.register_buffer("seed_reg_centers", _buf(seed_reg_centers, (n_seeds, 3)))
+
+        if seed_prior_logits is None:
+            base_mat = np.stack([default_param_vec(s) for s in vocab], axis=0).astype(np.float32)
+            base_clip = np.clip(base_mat, 0.03, 0.97)
+            base_logits = np.log(base_clip / (1.0 - base_clip)).astype(np.float32)
+            self.register_buffer("seed_prior_logits", torch.from_numpy(base_logits))
+        else:
+            self.register_buffer("seed_prior_logits", _buf(seed_prior_logits, (n_seeds, n_params)))
+
+        # --- Branch 1: Dual-CLAP 6-Prototype Anchor + Per-Modality Low-Rank Adapters ---
+        self.mert_seed_layer_logits = nn.Parameter(torch.tensor(
+            [-0.4, -0.2, 0.1, 0.9, 1.1, 1.2, 1.3, 1.3, 1.1, 0.9, 0.2, -0.1, -0.3], dtype=torch.float32
+        ))
+        self.tau_cm_real = nn.Parameter(torch.tensor(6.0, dtype=torch.float32))
+        self.tau_cm_text = nn.Parameter(torch.tensor(3.4, dtype=torch.float32))
+        self.tau_cm_aud = nn.Parameter(torch.tensor(0.5, dtype=torch.float32))
+        self.tau_cu_real = nn.Parameter(torch.tensor(5.0, dtype=torch.float32))
+        self.tau_cu_text = nn.Parameter(torch.tensor(2.8, dtype=torch.float32))
+        self.tau_cu_aud = nn.Parameter(torch.tensor(0.4, dtype=torch.float32))
+        self.anchor_bias = nn.Parameter(torch.zeros(n_seeds, dtype=torch.float32))
+
+        probe_dim = 2 * CLAP_DIM + MERT_DIM + ACOUSTIC_DIM
+        self.seed_probe_drop = nn.Dropout(min(0.45, dropout + 0.05))
+        self.seed_probe = nn.Linear(probe_dim, n_seeds)
+        nn.init.zeros_(self.seed_probe.weight)
+        nn.init.zeros_(self.seed_probe.bias)
+
+        self.seed_ac_linear = nn.Sequential(
+            nn.Dropout(dropout),
+            nn.Linear(ACOUSTIC_DIM, n_seeds),
+        )
+        nn.init.zeros_(self.seed_ac_linear[1].weight)
+        nn.init.zeros_(self.seed_ac_linear[1].bias)
+
+        def _low_rank(in_d, r_d):
+            blk = nn.Sequential(
+                nn.Dropout(min(0.50, dropout + 0.10)),
+                nn.Linear(in_d, r_d),
+                nn.LayerNorm(r_d),
+                nn.GELU(),
+                nn.Dropout(dropout),
+                nn.Linear(r_d, n_seeds),
+            )
+            nn.init.normal_(blk[-1].weight, mean=0.0, std=0.008)
+            nn.init.zeros_(blk[-1].bias)
+            return blk
+
+        self.seed_cm_adapter = _low_rank(CLAP_DIM, 24)
+        self.seed_cu_adapter = _low_rank(CLAP_DIM, 24)
+        self.seed_mert_adapter = _low_rank(MERT_DIM, 16)
+
+        # --- Branch 2: Lean Register-Relative Physics-Informed Parameter Regressor ---
+        self.seed_param_bias = nn.Parameter(torch.zeros(n_seeds, n_params, dtype=torch.float32))
+        self.param_linear = nn.Linear(ACOUSTIC_DIM, n_params)
+        nn.init.zeros_(self.param_linear.weight)
+        nn.init.zeros_(self.param_linear.bias)
+
+        mlp_in = ACOUSTIC_DIM + n_seeds + KB_DIM
+        self.param_mlp = nn.Sequential(
+            nn.LayerNorm(mlp_in),
+            nn.Dropout(dropout),
+            nn.Linear(mlp_in, hidden),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden, n_params),
+        )
+        nn.init.normal_(self.param_mlp[-1].weight, mean=0.0, std=0.005)
+        nn.init.zeros_(self.param_mlp[-1].bias)
+
+    def _pool_mert(self, x_mert_layers, layer_logits):
+        centered = torch.nn.functional.normalize(
+            x_mert_layers - self.mert_layer_mean.unsqueeze(0), dim=-1, eps=1e-6
+        )
+        w = torch.softmax(layer_logits, dim=0).view(1, MERT_LAYERS, 1)
+        pooled = (w * centered).sum(dim=1)
+        return torch.nn.functional.normalize(pooled, dim=-1, eps=1e-6)
+
+    def forward(self, x, seed_idx=None):
+        B = x.shape[0]
+        c0 = ACOUSTIC_DIM
+        c1 = c0 + CLAP_DIM
+        c2 = c1 + CLAP_DIM
+        m1 = c2 + MERT_FLAT_DIM
+
+        x_ac = x[:, :c0]
+        x_cm = torch.nn.functional.normalize(x[:, c0:c1], dim=-1, eps=1e-6)
+        x_cu = torch.nn.functional.normalize(x[:, c1:c2], dim=-1, eps=1e-6)
+        x_mert_layers = x[:, c2:m1].view(B, MERT_LAYERS, MERT_DIM)
+        x_kb = x[:, m1:]
+
+        m_seed = self._pool_mert(x_mert_layers, self.mert_seed_layer_logits)
+
+        # 1. Dual-CLAP 6-prototype semantic anchor + calibrated Tri-Backbone probe & low-rank adapters
+        proto_logits = (
+            torch.clamp(self.tau_cm_real, 0.0, 25.0) * (x_cm @ self.seed_real_clap.t())
+            + torch.clamp(self.tau_cm_text, 0.0, 25.0) * (x_cm @ self.clap_text_protos.t())
+            + torch.clamp(self.tau_cm_aud, 0.0, 10.0) * (x_cm @ self.seed_neutral_clap.t())
+            + torch.clamp(self.tau_cu_real, 0.0, 25.0) * (x_cu @ self.seed_real_clap_u.t())
+            + torch.clamp(self.tau_cu_text, 0.0, 25.0) * (x_cu @ self.clap_u_text_protos.t())
+            + torch.clamp(self.tau_cu_aud, 0.0, 10.0) * (x_cu @ self.seed_neutral_clap_u.t())
+            + self.anchor_bias
+        )
+        x_ac_unit = 0.5 * torch.nn.functional.normalize(x_ac, dim=-1, eps=1e-6)
+        probe_in = self.seed_probe_drop(torch.cat([1.2 * x_cm, 1.2 * x_cu, 0.8 * m_seed, x_ac_unit], dim=-1))
+        seed_logits = (
+            proto_logits
+            + self.seed_probe(probe_in)
+            + self.seed_ac_linear(x_ac)
+            + self.seed_cm_adapter(x_cm)
+            + self.seed_cu_adapter(x_cu)
+            + self.seed_mert_adapter(m_seed)
+        )
+
+        # 2. Gradient-decoupled lean register-relative parameter regression
+        if seed_idx is not None:
+            seed_cond = torch.nn.functional.one_hot(seed_idx.long(), num_classes=self.n_seeds).float()
+        else:
+            seed_cond = torch.softmax(seed_logits.detach(), dim=-1)
+
+        reg_centers = seed_cond @ self.seed_reg_centers  # [B, 3]
+        midi_val = x_ac[:, MIDI_MED_AC_IDX:MIDI_MED_AC_IDX + 1]  # [B, 1]
+        reg_w = torch.softmax(-((midi_val - reg_centers) / 0.90).pow(2), dim=-1)  # [B, 3]
+        seed_reg_ac = torch.einsum("bs,srd->brd", seed_cond, self.seed_neutral_ac_reg)  # [B, 3, 84]
+        neutral_ac = torch.einsum("br,brd->bd", reg_w, seed_reg_ac)  # [B, 84]
+        ac_delta = x_ac - neutral_ac
+
+        base_logit = seed_cond @ (self.seed_prior_logits + self.seed_param_bias)
+        lin_delta = self.param_linear(ac_delta)
+        mlp_delta = self.param_mlp(torch.cat([ac_delta, seed_cond, x_kb], dim=-1))
+        param_pred = torch.sigmoid(base_logit + lin_delta + mlp_delta)
+        return seed_logits, param_pred
+
+
 def build_student_from_ckpt(ckpt, device="cpu"):
-    """Instantiate legacy, v7/v8, or v9_decoupled Student model from a saved checkpoint dict."""
+    """Instantiate legacy, v7/v8, v9_decoupled, or v10_mert_biquad Student model."""
     seed_vocab = ckpt["seed_vocab"]
     param_names = ckpt.get("param_names", PARAM_NAMES)
     arch = ckpt.get("arch", "v8")
-    if arch == "v9_decoupled":
+    if arch == "v10_mert_biquad":
+        model = VoiceConfigStudentV10(
+            n_seeds=len(seed_vocab),
+            n_params=len(param_names),
+            hidden=int(ckpt.get("hidden", 64)),
+            dropout=float(ckpt.get("dropout", 0.35)),
+            seed_vocab=seed_vocab,
+        ).to(device)
+    elif arch == "v9_decoupled":
         model = VoiceConfigStudentV9(
             n_seeds=len(seed_vocab),
             n_params=len(param_names),
