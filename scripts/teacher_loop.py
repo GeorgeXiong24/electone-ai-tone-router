@@ -425,26 +425,26 @@ def trust_region_polish(song, keyboard, stem, student_cfg, cleaned_wav, run_root
         yc = pe._normalize_rms(pe._load_cand_aligned(wav_path, len(y_ref), sr=sr_eval))
         return pe._apply_neutral_eval_reverb(yc, y_ref, sr=sr_eval)
 
-    # Stage A: 2-pass Differentiable Biquad joint spectral solve (all 9 spectral SFZ params at once!)
-    # Pass 1: free physics solve (escapes bad cutoff/EQ3 local traps); Pass 2: residual polish pass
+    # Stage A: 2-pass Differentiable Biquad v11 joint spectral solve
+    # (15 DOF: LPF+HPF+veltrack+resonance + 4-band lshelf/peak/peak/hshelf + variable BW + cepstral MFCC!)
     try:
         y_c0 = _load_eval_cand(init_b["audition_wav"])
         mean_vel = float(np.mean([e[3] for e in cached_ev])) if cached_ev else 0.75
         mean_vel = mean_vel / 127.0 if mean_vel > 1.0 else mean_vel
 
-        cfg_p1, _ = dbq.solve_sfz_spectral_params(
+        cfg_p1, _ = dbq.solve_sfz_spectral_params_v11(
             y_ref, y_c0, init_b["config"], sr=sr_eval, mean_vel=mean_vel,
-            steps=140, lr=0.08, prior_cfg=student_cfg, prior_weight=0.08, eq_effort_w=0.08,
+            steps=180, lr=0.075, use_shelves=True, eq_effort_w=0.04,
         )
         b_p1, m_p1, obj_p1 = eval_cfg(cfg_p1, "dbq_0", use_clap=False, ev=cached_ev)
         if _is_better(m_p1, obj_p1):
             best_b, best_m, best_obj = b_p1, m_p1, obj_p1
 
-        # Residual pass 2 starting from best spectral render so far (corrects ~0.5 dB nonlinear/reverb gap)
+        # Residual pass 2 starting from best spectral render so far (closes nonlinear/reverb gap)
         y_c1 = _load_eval_cand(best_b["audition_wav"])
-        cfg_p2, _ = dbq.solve_sfz_spectral_params(
+        cfg_p2, _ = dbq.solve_sfz_spectral_params_v11(
             y_ref, y_c1, best_b["config"], sr=sr_eval, mean_vel=mean_vel,
-            steps=100, lr=0.06, prior_cfg=student_cfg, prior_weight=0.14, eq_effort_w=0.10,
+            steps=130, lr=0.055, use_shelves=True, eq_effort_w=0.05,
         )
         b_p2, m_p2, obj_p2 = eval_cfg(cfg_p2, "dbq_1", use_clap=False, ev=cached_ev)
         if _is_better(m_p2, obj_p2):
@@ -459,49 +459,90 @@ def trust_region_polish(song, keyboard, stem, student_cfg, cleaned_wav, run_root
             if _is_better(m_a, obj_a):
                 best_b, best_m, best_obj = b_a, m_a, obj_a
 
-    # Stage B: Focused 3-D envelope & fine-cutoff polish (converges cleanly inside 5-6 evals!)
-    stage_b_evals = max(0, int(max_evals) - 2)
-    base_vec = sm.encode_params(best_b["config"]["sfz"], seed_name)
-    x0 = np.array([base_vec[idx] for idx in env_indices], dtype=np.float64)
-    env_bounds = []
-    for p_name, idx in zip(env_params, env_indices):
-        r = 0.28 if p_name != "cutoff_hz" else 0.22
-        lo = max(0.0, float(base_vec[idx]) - r)
-        hi = min(1.0, float(base_vec[idx]) + r)
-        if hi - lo < 0.08:
-            lo, hi = max(0.0, float(base_vec[idx]) - 0.15), min(1.0, float(base_vec[idx]) + 0.15)
-        env_bounds.append((lo, hi))
-
     eval_counter = {"n": 0}
     best_track = {"b": best_b, "m": best_m, "obj": best_obj}
 
-    def powell_obj(x):
-        if eval_counter["n"] >= stage_b_evals:
-            return -best_track["obj"]
-        vec = base_vec.copy()
-        for j, idx in enumerate(env_indices):
-            lo, hi = env_bounds[j]
-            vec[idx] = float(np.clip(x[j], lo, hi))
-        cand = sm.decode_params(vec, seed_name)
-        tag = f"tr_{eval_counter['n']:02d}"
-        eval_counter["n"] += 1
-        b_c, m_c, obj_c = eval_cfg(cand, tag, use_clap=False, ev=cached_ev)
-        better = (
-            (best_track["m"].get("clipping") and not m_c.get("clipping"))
-            or (not m_c.get("clipping") and obj_c > best_track["obj"])
-        )
-        if better:
-            best_track["b"] = b_c
-            best_track["m"] = m_c
-            best_track["obj"] = obj_c
-        return -obj_c
+    # Stage B: Closed-Form Attack & Release Articulation Matching (deterministic, zero wasted evals!)
+    try:
+        atk_r = float(best_track["m"].get("atk_ref_ms", 0.0))
+        atk_c = float(best_track["m"].get("atk_cand_ms", 0.0))
+        atk_diff_ms = atk_r - atk_c
+        cur_atk = float(best_track["b"]["config"]["sfz"].get("ampeg_attack", 0.003))
+        if abs(atk_diff_ms) > 4.0:
+            # Closed-form linear-ramp approximation: 10->90% attack delta ≈ 0.8 * ampeg_attack
+            atk_candidates = []
+            if atk_diff_ms > 4.0:
+                a1 = float(np.clip(cur_atk + 0.00095 * atk_diff_ms, 0.001, 0.25))
+                a2 = float(np.clip(cur_atk + 0.00145 * atk_diff_ms, 0.001, 0.25))
+                atk_candidates = [a1, a2]
+            else:
+                a1 = float(np.clip(cur_atk + 0.00095 * atk_diff_ms, 0.001, 0.25))
+                if abs(a1 - cur_atk) > 0.002:
+                    atk_candidates = [a1]
+            for ai, a_val in enumerate(atk_candidates):
+                cand = copy.deepcopy(best_track["b"]["config"])
+                cand["sfz"]["ampeg_attack"] = round(a_val, 5)
+                eval_counter["n"] += 1
+                b_c, m_c, obj_c = eval_cfg(cand, f"atk_{ai}", use_clap=False, ev=cached_ev)
+                if (best_track["m"].get("clipping") and not m_c.get("clipping")) or (not m_c.get("clipping") and obj_c > best_track["obj"]):
+                    best_track["b"], best_track["m"], best_track["obj"] = b_c, m_c, obj_c
 
-    if stage_b_evals > 0:
+        # Adaptive release matching (test tighter & longer tail based on sustain ratio)
+        cur_rel = float(best_track["b"]["config"]["sfz"].get("ampeg_release", 0.35))
+        for ri, mult in enumerate((0.55, 1.75)):
+            r_val = float(np.clip(cur_rel * mult, 0.08, 1.4))
+            if abs(r_val - cur_rel) < 0.03:
+                continue
+            cand = copy.deepcopy(best_track["b"]["config"])
+            cand["sfz"]["ampeg_release"] = round(r_val, 5)
+            eval_counter["n"] += 1
+            b_c, m_c, obj_c = eval_cfg(cand, f"rel_{ri}", use_clap=False, ev=cached_ev)
+            if (best_track["m"].get("clipping") and not m_c.get("clipping")) or (not m_c.get("clipping") and obj_c > best_track["obj"]):
+                best_track["b"], best_track["m"], best_track["obj"] = b_c, m_c, obj_c
+    except Exception:
+        pass
+
+    # Stage C: Focused local Powell polish on remaining budget (preserves ALL v11 variant & 4-band shelf opcodes!)
+    stage_c_evals = max(0, int(max_evals) - 2 - int(eval_counter["n"]))
+    if stage_c_evals >= 2:
+        anchor_cfg = copy.deepcopy(best_track["b"]["config"])
+        c_atk0 = float(anchor_cfg["sfz"]["ampeg_attack"])
+        c_rel0 = float(anchor_cfg["sfz"]["ampeg_release"])
+        c_cut0 = float(anchor_cfg["sfz"]["cutoff_hz"])
+        c_bounds = [
+            (max(0.001, c_atk0 * 0.4), min(0.25, max(c_atk0 * 2.2, c_atk0 + 0.035))),
+            (max(0.08, c_rel0 * 0.5), min(1.4, c_rel0 * 1.8)),
+            (max(550.0, c_cut0 * 0.65), min(16000.0, c_cut0 * 1.5)),
+        ]
+        x0 = np.array([c_atk0, c_rel0, c_cut0], dtype=np.float64)
+        p_used = {"n": 0}
+
+        def powell_obj(x):
+            if p_used["n"] >= stage_c_evals:
+                return -best_track["obj"]
+            cand = copy.deepcopy(anchor_cfg)
+            cand["sfz"]["ampeg_attack"] = round(float(np.clip(x[0], c_bounds[0][0], c_bounds[0][1])), 5)
+            cand["sfz"]["ampeg_release"] = round(float(np.clip(x[1], c_bounds[1][0], c_bounds[1][1])), 5)
+            cand["sfz"]["cutoff_hz"] = round(float(np.clip(x[2], c_bounds[2][0], c_bounds[2][1])), 5)
+            tag = f"tr_{p_used['n']:02d}"
+            p_used["n"] += 1
+            eval_counter["n"] += 1
+            b_c, m_c, obj_c = eval_cfg(cand, tag, use_clap=False, ev=cached_ev)
+            better = (
+                (best_track["m"].get("clipping") and not m_c.get("clipping"))
+                or (not m_c.get("clipping") and obj_c > best_track["obj"])
+            )
+            if better:
+                best_track["b"] = b_c
+                best_track["m"] = m_c
+                best_track["obj"] = obj_c
+            return -obj_c
+
         try:
             minimize(
                 powell_obj, x0, method="Powell",
-                bounds=env_bounds,
-                options={"maxfev": stage_b_evals, "xtol": 0.06, "ftol": 0.4},
+                bounds=c_bounds,
+                options={"maxfev": stage_c_evals, "xtol": 0.05, "ftol": 0.35},
             )
         except Exception:
             pass
@@ -539,6 +580,119 @@ def trust_region_polish(song, keyboard, stem, student_cfg, cleaned_wav, run_root
         "improved": final_b is not init_b,
     }
     return final_b, final_m, summary
+
+
+def select_best_seed_variant(song, keyboard, stem, base_cfg, cleaned_wav, run_root,
+                             cached_events=None, clap_variant="music", use_mert=True):
+    """Physics-aligned Multi-Archetype Seed Variant Selector (deep_v11).
+
+    For any canonical seed family with >= 2 registered sub-archetype SFZs (e.g.,
+    `electric_piano`: `rhodes_warm` vs `dx7_bright_fm` vs `ep_bark_vintage`;
+    `organ`: `organ_quiet` vs `pipe_cathedral` vs `hammond_jazz`;
+    `bass`: `acoustic_upright` vs `electric_finger` vs `synth_sub`;
+    `trumpet`: `orchestral_vib` vs `jazz_bright` vs `muted_jazz`),
+    runs a fast 1-pass `diff_biquad_v11` spectral equalization on each variant over the
+    locked transcribed phrase so every sub-archetype is compared fairly at its true
+    timbral potential using `local_score + CLAP-Music + MERT`.
+    """
+    import copy
+    import diff_biquad as dbq
+
+    seed_name = base_cfg["seed_instrument"]
+    if not os.path.isfile(vcs.SEED_REGISTRY_PATH):
+        return "default", base_cfg, []
+    reg = json.load(open(vcs.SEED_REGISTRY_PATH, encoding="utf-8"))
+    v_map = reg.get(seed_name, {}).get("variants", {})
+    if not isinstance(v_map, dict) or len(v_map) <= 1:
+        return "default", base_cfg, []
+
+    v_dir = os.path.join(run_root, "_variant_sel")
+    os.makedirs(v_dir, exist_ok=True)
+    sr_eval = 22050
+    y_ref = pe._load_active_slice(cleaned_wav, sr=sr_eval, max_sec=5.0)
+    if seed_name in ("flute", "violin"):
+        y_ref = pe._eval_hpf(y_ref, sr_eval, cutoff_hz=120.0)
+    y_ref = pe._normalize_rms(y_ref)
+    mean_vel = float(np.mean([e[3] for e in cached_events])) if cached_events else 0.75
+    mean_vel = mean_vel / 127.0 if mean_vel > 1.0 else mean_vel
+
+    try:
+        import clap_scorer as cs
+    except Exception:
+        cs = None
+    try:
+        import mert_encoder as me
+        ref_mert = me.pooled_embedding(cleaned_wav) if use_mert else None
+    except Exception:
+        me = None
+        ref_mert = None
+
+    best_vname = "default"
+    best_cfg = copy.deepcopy(base_cfg)
+    best_comb = -1e9
+    scores_log = []
+
+    for vname, vinfo in v_map.items():
+        try:
+            c0 = copy.deepcopy(base_cfg)
+            c0["seed_variant"] = vname
+            # Use variant's natural attack/release starting point if not default
+            if os.path.abspath(vinfo["sfz_path"]) != os.path.abspath(reg[seed_name]["sfz_path"]):
+                c0["sfz"]["cutoff_hz"] = float(vinfo.get("default_cutoff_hz", c0["sfz"]["cutoff_hz"]))
+                c0["sfz"]["ampeg_attack"] = float(vinfo.get("default_attack", c0["sfz"]["ampeg_attack"]))
+                c0["sfz"]["ampeg_release"] = float(vinfo.get("default_release", c0["sfz"]["ampeg_release"]))
+                for k_eq in ("eq1_db", "eq2_db", "eq3_db", "eq4_db"):
+                    c0["sfz"][k_eq] = 0.0
+            b0 = vcs.compile_and_render(
+                song, keyboard, stem, c0, os.path.join(v_dir, f"{vname}_0"),
+                cached_clean_wav=cleaned_wav, cached_events=cached_events,
+            )
+            yc0 = pe._normalize_rms(pe._load_cand_aligned(b0["audition_wav"], len(y_ref), sr=sr_eval))
+            yc0 = pe._apply_neutral_eval_reverb(yc0, y_ref, sr=sr_eval)
+            c1, _ = dbq.solve_sfz_spectral_params_v11(
+                y_ref, yc0, b0["config"], sr=sr_eval, mean_vel=mean_vel,
+                steps=110, lr=0.075, use_shelves=True, eq_effort_w=0.045,
+            )
+            b1 = vcs.compile_and_render(
+                song, keyboard, stem, c1, os.path.join(v_dir, f"{vname}_1"),
+                cached_clean_wav=cleaned_wav, cached_events=cached_events,
+            )
+            m1 = pe.evaluate_pair(
+                cleaned_wav, b1["audition_wav"],
+                aligned_phrase=True, apply_eval_reverb=True, use_clap=True, seed_instrument=seed_name,
+            )
+            clap_m = float(cs.clap_audio_similarity(cleaned_wav, b1["audition_wav"], variant=clap_variant) or 0.0) if cs else 0.0
+            mert_s = 0.0
+            if me is not None and ref_mert is not None:
+                cm = me.pooled_embedding(b1["audition_wav"])
+                mert_s = float(np.dot(ref_mert, cm)) if cm is not None else 0.0
+
+            # Combined real-timbre score: exact local_score (already includes eval CLAP) + CLAP-Music + MERT
+            # + slight preference for lower EQ strain (naturally matching timbre beats over-EQ'd mismatch!)
+            eq_pen = 0.12 * pe.eq_effort_penalty(b1["config"]["sfz"])
+            comb = float(m1["local_score"]) + 8.0 * clap_m + 6.0 * mert_s - eq_pen
+            if m1.get("clipping"):
+                comb -= 40.0
+            scores_log.append({
+                "variant": vname,
+                "local_score": float(m1["local_score"]),
+                "audible_score": float(m1.get("audible_score", m1["local_score"])),
+                "ltas_mae_db": float(m1["ltas_mae_db"]),
+                "mfcc_dist": float(m1["mfcc_dist"]),
+                "clap_eval": float(m1.get("clap_sim") or 0.0),
+                "clap_music": round(clap_m, 4),
+                "mert_sim": round(mert_s, 4),
+                "combined": round(comb, 2),
+            })
+            if comb > best_comb:
+                best_comb = comb
+                best_vname = vname
+                best_cfg = copy.deepcopy(b1["config"])
+        except Exception:
+            continue
+
+    shutil.rmtree(v_dir, ignore_errors=True)
+    return best_vname, best_cfg, scores_log
 
 
 def deepseek_plan_next(current_cfg, metrics, qwen_critique, history=None, allow_seed_switch=True, allowed_seeds=None):

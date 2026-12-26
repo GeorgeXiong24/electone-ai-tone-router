@@ -631,7 +631,7 @@ def build_student_from_ckpt(ckpt, device="cpu"):
     seed_vocab = ckpt["seed_vocab"]
     param_names = ckpt.get("param_names", PARAM_NAMES)
     arch = ckpt.get("arch", "v8")
-    if arch == "v10_mert_biquad":
+    if arch in ("v10_mert_biquad", "v11_mert_biquad"):
         model = VoiceConfigStudentV10(
             n_seeds=len(seed_vocab),
             n_params=len(param_names),

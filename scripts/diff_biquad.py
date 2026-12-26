@@ -390,6 +390,348 @@ def solve_sfz_spectral_params(y_ref, y_cand_init, init_cfg, sr=22050,
     }
 
 
+# Precompute (20, 64) DCT-II basis for differentiable cepstral/MFCC spectral-envelope alignment
+_DCT_K = np.arange(1, 20, dtype=np.float32)[:, None]
+_DCT_N = np.arange(N_SPEC_BINS, dtype=np.float32)[None, :]
+DCT_CEP_MAT_NP = np.cos(math.pi * _DCT_K * (_DCT_N + 0.5) / float(N_SPEC_BINS)).astype(np.float32)
+DCT_CEP_MAT_NP /= (np.linalg.norm(DCT_CEP_MAT_NP, axis=1, keepdims=True) + 1e-8)
+
+
+def _rbj_peak_sq_torch(cw, sw, c2w, s2w, fk, gk, bw, sr=44100.0):
+    A = torch.pow(10.0, gk / 40.0)
+    w0 = (2.0 * math.pi / float(sr)) * torch.clamp(fk, min=25.0, max=0.45 * sr)
+    sw0, cw0 = torch.sin(w0), torch.cos(w0)
+    alpha = sw0 * torch.sinh((math.log(2.0) / 2.0) * torch.clamp(bw, min=0.35, max=3.5) * (w0 / torch.clamp(sw0, min=1e-6)))
+    return _rbj_mag_sq_torch(
+        cw, sw, c2w, s2w,
+        1.0 + alpha * A, -2.0 * cw0, 1.0 - alpha * A,
+        1.0 + alpha / A, -2.0 * cw0, 1.0 - alpha / A,
+    )
+
+
+def _rbj_lshelf_sq_torch(cw, sw, c2w, s2w, fk, gk, bw, sr=44100.0):
+    """Calibrated sfizz `lshelf` RBJ response using octave-bandwidth alpha."""
+    A = torch.pow(10.0, gk / 40.0)
+    sqA = torch.sqrt(torch.clamp(A, min=1e-4))
+    w0 = (2.0 * math.pi / float(sr)) * torch.clamp(fk, min=25.0, max=0.45 * sr)
+    sw0, cw0 = torch.sin(w0), torch.cos(w0)
+    alpha = sw0 * torch.sinh((math.log(2.0) / 2.0) * torch.clamp(bw, min=0.4, max=3.5) * (w0 / torch.clamp(sw0, min=1e-6)))
+    t_sq = 2.0 * sqA * alpha
+    b0 = A * ((A + 1.0) - (A - 1.0) * cw0 + t_sq)
+    b1 = 2.0 * A * ((A - 1.0) - (A + 1.0) * cw0)
+    b2 = A * ((A + 1.0) - (A - 1.0) * cw0 - t_sq)
+    a0 = (A + 1.0) + (A - 1.0) * cw0 + t_sq
+    a1 = -2.0 * ((A - 1.0) + (A + 1.0) * cw0)
+    a2 = (A + 1.0) + (A - 1.0) * cw0 - t_sq
+    return _rbj_mag_sq_torch(cw, sw, c2w, s2w, b0, b1, b2, a0, a1, a2)
+
+
+def _rbj_hshelf_sq_torch(cw, sw, c2w, s2w, fk, gk, bw, sr=44100.0):
+    """Calibrated sfizz `hshelf` RBJ response using octave-bandwidth alpha."""
+    A = torch.pow(10.0, gk / 40.0)
+    sqA = torch.sqrt(torch.clamp(A, min=1e-4))
+    w0 = (2.0 * math.pi / float(sr)) * torch.clamp(fk, min=25.0, max=0.45 * sr)
+    sw0, cw0 = torch.sin(w0), torch.cos(w0)
+    alpha = sw0 * torch.sinh((math.log(2.0) / 2.0) * torch.clamp(bw, min=0.4, max=3.5) * (w0 / torch.clamp(sw0, min=1e-6)))
+    t_sq = 2.0 * sqA * alpha
+    b0 = A * ((A + 1.0) + (A - 1.0) * cw0 + t_sq)
+    b1 = -2.0 * A * ((A - 1.0) + (A + 1.0) * cw0)
+    b2 = A * ((A + 1.0) + (A - 1.0) * cw0 - t_sq)
+    a0 = (A + 1.0) - (A - 1.0) * cw0 + t_sq
+    a1 = 2.0 * ((A - 1.0) - (A + 1.0) * cw0)
+    a2 = (A + 1.0) - (A - 1.0) * cw0 - t_sq
+    return _rbj_mag_sq_torch(cw, sw, c2w, s2w, b0, b1, b2, a0, a1, a2)
+
+
+def sfz_transfer_v11_db_torch(cutoff_hz, hpf_hz, fil_veltrack, res_db,
+                              eq1_f, eq1_g, eq1_bw, eq1_is_lshelf,
+                              eq2_f, eq2_g, eq2_bw,
+                              eq3_f, eq3_g, eq3_bw,
+                              eq4_f, eq4_g, eq4_bw, eq4_is_hshelf=True,
+                              freqs_hz=None, sr=44100.0, mean_vel=0.75):
+    """Full 4-band Shelf + Variable-BW Peak + LPF/HPF differentiable transfer response `[B, F]` (dB)."""
+    device = cutoff_hz.device
+    dtype = cutoff_hz.dtype
+    if freqs_hz is None:
+        freqs = torch.as_tensor(SPEC_FREQS_NP, device=device, dtype=dtype).unsqueeze(0)
+    else:
+        freqs = torch.as_tensor(freqs_hz, device=device, dtype=dtype)
+        if freqs.ndim == 1:
+            freqs = freqs.unsqueeze(0)
+
+    w = (2.0 * math.pi / float(sr)) * freqs
+    cw, sw = torch.cos(w), torch.sin(w)
+    c2w, s2w = torch.cos(2.0 * w), torch.sin(2.0 * w)
+
+    # 1. LPF 2-pole with velocity tracking and learnable resonance
+    fc_eff = torch.clamp(cutoff_hz * torch.pow(2.0, (float(mean_vel) / 1200.0) * fil_veltrack), min=20.0, max=0.47 * sr)
+    q_lpf = torch.pow(10.0, torch.clamp(res_db, min=0.0, max=6.0) / 20.0)
+    w0 = (2.0 * math.pi / float(sr)) * fc_eff
+    sw0, cw0 = torch.sin(w0), torch.cos(w0)
+    alpha = sw0 / (2.0 * q_lpf)
+    h_sq = _rbj_mag_sq_torch(
+        cw, sw, c2w, s2w,
+        0.5 * (1.0 - cw0), 1.0 - cw0, 0.5 * (1.0 - cw0),
+        1.0 + alpha, -2.0 * cw0, 1.0 - alpha,
+    )
+
+    # 2. HPF 2-pole
+    fc2 = torch.clamp(hpf_hz, min=15.0, max=0.45 * sr)
+    w0 = (2.0 * math.pi / float(sr)) * fc2
+    sw0, cw0 = torch.sin(w0), torch.cos(w0)
+    alpha = sw0 / 2.0
+    h_sq = h_sq * _rbj_mag_sq_torch(
+        cw, sw, c2w, s2w,
+        0.5 * (1.0 + cw0), -(1.0 + cw0), 0.5 * (1.0 + cw0),
+        1.0 + alpha, -2.0 * cw0, 1.0 - alpha,
+    )
+
+    # 3. EQ1 (lshelf or peak), EQ2 (peak), EQ3 (peak), EQ4 (hshelf or peak)
+    if eq1_is_lshelf:
+        h_sq = h_sq * _rbj_lshelf_sq_torch(cw, sw, c2w, s2w, eq1_f, eq1_g, eq1_bw, sr=sr)
+    else:
+        h_sq = h_sq * _rbj_peak_sq_torch(cw, sw, c2w, s2w, eq1_f, eq1_g, eq1_bw, sr=sr)
+
+    h_sq = h_sq * _rbj_peak_sq_torch(cw, sw, c2w, s2w, eq2_f, eq2_g, eq2_bw, sr=sr)
+    h_sq = h_sq * _rbj_peak_sq_torch(cw, sw, c2w, s2w, eq3_f, eq3_g, eq3_bw, sr=sr)
+
+    if eq4_is_hshelf:
+        h_sq = h_sq * _rbj_hshelf_sq_torch(cw, sw, c2w, s2w, eq4_f, eq4_g, eq4_bw, sr=sr)
+    else:
+        h_sq = h_sq * _rbj_peak_sq_torch(cw, sw, c2w, s2w, eq4_f, eq4_g, eq4_bw, sr=sr)
+
+    return 10.0 * torch.log10(torch.clamp(h_sq, min=1e-12))
+
+
+def sfz_transfer_v11_from_cfg(sfz_cfg, freqs_hz=None, sr=44100.0, mean_vel=0.75):
+    """Exact 1-D `(F,)` dB transfer response for any v10/v11 SFZ config dict."""
+    def _t(v):
+        return torch.tensor([[float(v)]], dtype=torch.float32)
+    with torch.no_grad():
+        h = sfz_transfer_v11_db_torch(
+            _t(sfz_cfg.get("cutoff_hz", 8000.0)),
+            _t(sfz_cfg.get("hpf_hz", 35.0)),
+            _t(sfz_cfg.get("fil_veltrack", 1200.0)),
+            _t(sfz_cfg.get("resonance", 0.5)),
+            _t(sfz_cfg.get("eq1_freq", 110.0)), _t(sfz_cfg.get("eq1_db", 0.0)), _t(sfz_cfg.get("eq1_bw", 1.0)),
+            str(sfz_cfg.get("eq1_type", "peak")).lower() == "lshelf",
+            _t(sfz_cfg.get("eq2_freq", 750.0)), _t(sfz_cfg.get("eq2_db", 0.0)), _t(sfz_cfg.get("eq2_bw", 1.0)),
+            _t(sfz_cfg.get("eq3_freq", 4000.0)), _t(sfz_cfg.get("eq3_db", 0.0)), _t(sfz_cfg.get("eq3_bw", 1.0)),
+            _t(sfz_cfg.get("eq4_freq", 5500.0)), _t(sfz_cfg.get("eq4_db", 0.0)), _t(sfz_cfg.get("eq4_bw", 1.0)),
+            str(sfz_cfg.get("eq4_type", "hshelf")).lower() == "hshelf",
+            freqs_hz=freqs_hz, sr=sr, mean_vel=mean_vel,
+        )
+    return h.squeeze(0).numpy().astype(np.float32)
+
+
+def solve_sfz_spectral_params_v11(y_ref, y_cand_init, init_cfg, sr=22050,
+                                  mean_vel=0.75, steps=180, lr=0.075,
+                                  use_shelves=True, eq_effort_w=0.045):
+    """Jointly optimize ALL 15 v11 SFZ spectral DOF in ~25 ms via 4-start differentiable Adam!
+
+    Optimizes:
+      - `cutoff_hz`, `hpf_hz`, `fil_veltrack`, `resonance`
+      - `eq1` (`lshelf` or `peak`: freq, db, bw)
+      - `eq2` (`peak`: freq, db, bw)
+      - `eq3` (`peak`: freq, db, bw)
+      - `eq4` (`hshelf`: freq, db, bw)
+    Minimizes a perceptual composite aligned directly with `perceptual_eval.evaluate_pair`:
+      active-band LTAS MAE + 64-bin fine spectral L1 + linear-weight high-band STFT L1 +
+      cepstral MFCC cosine distance + spectral centroid + spectral tilt + soft EQ effort.
+    """
+    seed_name = init_cfg["seed_instrument"]
+    ref_s64, ref_oct = extract_log64_spectrum(y_ref, sr=sr)
+    cand_s64, cand_oct = extract_log64_spectrum(y_cand_init, sr=sr)
+    h_init_db = sfz_transfer_v11_from_cfg(init_cfg["sfz"], sr=44100.0, mean_vel=mean_vel)
+    raw_s64 = (cand_s64 - h_init_db).astype(np.float32)
+    oct_w = pe._active_band_weights(ref_oct, cand_oct, seed_instrument=seed_name).astype(np.float32)
+
+    # Instrument-aware physical bounds matching upgraded voice_config_schema.py
+    cut_lo_map = {
+        "violin": 2800.0, "strings_ensemble": 2800.0, "flute": 2800.0,
+        "trumpet": 2000.0, "piano": 1400.0, "acoustic_guitar": 1400.0,
+        "saxophone": 1400.0, "electric_guitar": 1200.0, "organ": 900.0,
+        "electric_piano": 900.0, "bass": 550.0,
+    }
+    cut_lo = cut_lo_map.get(seed_name, 900.0)
+    eq_hi_hi = 14.0 if seed_name == "electric_piano" else 12.0
+    eq1_hi = 4.0 if seed_name in ("violin", "strings_ensemble", "flute", "trumpet") else 12.0
+    eq3_lo = -8.0 if seed_name in ("violin", "strings_ensemble", "flute", "trumpet") else -12.0
+
+    # 15-D spec: (name, lo, hi, is_log)
+    spec_dims = [
+        ("cutoff_hz", cut_lo, 16000.0, True),
+        ("hpf_hz", 20.0, 480.0, True),
+        ("fil_veltrack", 0.0, 2600.0, False),
+        ("resonance", 0.0, 4.5, False),
+        ("eq1_freq", 65.0, 360.0, True),
+        ("eq1_db", -12.0, eq1_hi, False),
+        ("eq1_bw", 0.7 if use_shelves else 0.5, 2.6, False),
+        ("eq2_freq", 300.0, 2200.0, True),
+        ("eq2_db", -12.0, 12.0, False),
+        ("eq2_bw", 0.45, 2.6, False),
+        ("eq3_freq", 1500.0, 6800.0, True),
+        ("eq3_db", eq3_lo, eq_hi_hi, False),
+        ("eq3_bw", 0.45, 2.6, False),
+        ("eq4_freq", 2200.0, 9000.0, True),
+        ("eq4_db", -12.0, eq_hi_hi, False),
+        ("eq4_bw", 0.8, 2.4, False),
+    ]
+    D = len(spec_dims)
+    lo_np = np.array([d[1] for d in spec_dims], dtype=np.float32)
+    hi_np = np.array([d[2] for d in spec_dims], dtype=np.float32)
+    is_log_np = np.array([d[3] for d in spec_dims], dtype=np.bool_)
+
+    def _enc(sfz_d):
+        v = np.zeros(D, dtype=np.float32)
+        for i, (nm, lo, hi, lg) in enumerate(spec_dims):
+            val = float(np.clip(sfz_d.get(nm, vcs.DEFAULT_CONFIG["sfz"].get(nm, 0.5 * (lo + hi))), lo, hi))
+            if lg:
+                v[i] = (math.log2(val) - math.log2(lo)) / max(1e-6, math.log2(hi) - math.log2(lo))
+            else:
+                v[i] = (val - lo) / max(1e-6, hi - lo)
+        return np.clip(v, 0.03, 0.97)
+
+    # 4 diverse multi-starts covering bright open, neutral shelf, warm dark, and init_cfg
+    s0 = _enc(init_cfg["sfz"])
+    s1 = np.array([0.92, 0.12, 0.35, 0.12, 0.45, 0.50, 0.65, 0.45, 0.50, 0.35, 0.50, 0.50, 0.35, 0.55, 0.50, 0.60], dtype=np.float32)
+    s2 = np.array([0.45, 0.25, 0.20, 0.18, 0.30, 0.58, 0.70, 0.60, 0.42, 0.30, 0.35, 0.55, 0.30, 0.35, 0.35, 0.60], dtype=np.float32)
+    s3 = np.array([0.82, 0.08, 0.15, 0.10, 0.60, 0.40, 0.55, 0.30, 0.58, 0.40, 0.72, 0.62, 0.35, 0.70, 0.65, 0.55], dtype=np.float32)
+    starts = np.clip(np.stack([s0, s1, s2, s3], axis=0), 0.03, 0.97)
+    init_logits = np.log(starts / (1.0 - starts)).astype(np.float32)
+
+    B = starts.shape[0]
+    lo_t = torch.from_numpy(lo_np).unsqueeze(0)
+    hi_t = torch.from_numpy(hi_np).unsqueeze(0)
+    lo_pos = torch.clamp(lo_t, min=1e-4)
+    hi_pos = torch.clamp(hi_t, min=1e-4)
+    log_mask = torch.from_numpy(is_log_np).unsqueeze(0)
+
+    raw_t = torch.from_numpy(np.repeat(raw_s64[None, :], B, axis=0))
+    ref_t = torch.from_numpy(np.repeat(ref_s64[None, :], B, axis=0))
+    octw_t = torch.from_numpy(np.repeat(oct_w[None, :], B, axis=0))
+    oct_mat = torch.from_numpy(OCT_BIN_MAT_NP)
+    dct_mat = torch.from_numpy(DCT_CEP_MAT_NP)
+    freqs_t = torch.from_numpy(SPEC_FREQS_NP).unsqueeze(0)
+    x_oct = torch.log2(torch.from_numpy(OCTAVE_BANDS_NP)).unsqueeze(0)
+
+    # Active bin weights + mild high-freq linear-density weight (directly cuts mr_stft_l1 too!)
+    bin_w = octw_t @ (oct_mat > 0).float()
+    bin_w = torch.where(bin_w > 0.0, bin_w, torch.full_like(bin_w, 0.08))
+    bw_sum = torch.clamp(bin_w.sum(dim=1, keepdim=True), min=1e-6)
+    lin_density_w = torch.clamp(freqs_t / 2000.0, min=0.25, max=2.5)
+    lin_density_w = lin_density_w / lin_density_w.mean()
+
+    r_max = ref_t.max(dim=1, keepdim=True).values
+    r_lin = torch.pow(10.0, (ref_t - r_max) / 10.0)
+    ref_oct_t = 10.0 * torch.log10(torch.clamp(r_lin @ oct_mat.T, min=1e-12)) + r_max
+    w_sum = torch.clamp(octw_t.sum(dim=1, keepdim=True), min=1e-6)
+    ref_oct_c = ref_oct_t - (octw_t * ref_oct_t).sum(dim=1, keepdim=True) / w_sum
+    ref_s_c = ref_t - (bin_w * ref_t).sum(dim=1, keepdim=True) / bw_sum
+    # Reference cepstral vector (proxy for MFCC 1..19)
+    ref_cep = ref_s_c @ dct_mat.T
+    ref_cep_n = torch.nn.functional.normalize(ref_cep, dim=1, eps=1e-6)
+
+    r_mag = torch.sqrt(torch.clamp(r_lin, min=1e-12)) * (bin_w > 0.08).float()
+    c_ref = (r_mag * freqs_t).sum(dim=1) / torch.clamp(r_mag.sum(dim=1), min=1e-9)
+
+    z = torch.nn.Parameter(torch.from_numpy(init_logits.copy()))
+    opt = torch.optim.Adam([z], lr=lr)
+
+    best_loss = float("inf")
+    best_phys = None
+    best_ltas = float("inf")
+
+    for _ in range(steps):
+        opt.zero_grad()
+        p01 = torch.sigmoid(z)
+        lin_v = lo_t + p01 * (hi_t - lo_t)
+        log_v = torch.pow(2.0, torch.log2(lo_pos) + p01 * (torch.log2(hi_pos) - torch.log2(lo_pos)))
+        phys = torch.where(log_mask, log_v, lin_v)
+
+        h_db = sfz_transfer_v11_db_torch(
+            phys[:, 0:1], phys[:, 1:2], phys[:, 2:3], phys[:, 3:4],
+            phys[:, 4:5], phys[:, 5:6], phys[:, 6:7], use_shelves,
+            phys[:, 7:8], phys[:, 8:9], phys[:, 9:10],
+            phys[:, 10:11], phys[:, 11:12], phys[:, 12:13],
+            phys[:, 13:14], phys[:, 14:15], phys[:, 15:16], use_shelves,
+            sr=44100.0, mean_vel=mean_vel,
+        )
+        pred_s = raw_t + h_db
+        p_max = pred_s.max(dim=1, keepdim=True).values
+        p_lin = torch.pow(10.0, (pred_s - p_max) / 10.0)
+        pred_oct_t = 10.0 * torch.log10(torch.clamp(p_lin @ oct_mat.T, min=1e-12)) + p_max
+        pred_oct_c = pred_oct_t - (octw_t * pred_oct_t).sum(dim=1, keepdim=True) / w_sum
+        oct_diff = pred_oct_c - ref_oct_c
+        ltas_mae = (octw_t * oct_diff.abs()).sum(dim=1) / w_sum.squeeze(1)
+
+        pred_s_c = pred_s - (bin_w * pred_s).sum(dim=1, keepdim=True) / bw_sum
+        fine_l1 = (bin_w * (pred_s_c - ref_s_c).abs()).sum(dim=1) / bw_sum.squeeze(1)
+        # Mild linear-density full-band L1 (also curbs extreme 4-10 kHz mr_stft_l1 divergence!)
+        full_mean_p = pred_s.mean(dim=1, keepdim=True)
+        full_mean_r = ref_t.mean(dim=1, keepdim=True)
+        stft_proxy = (lin_density_w * ((pred_s - full_mean_p) - (ref_t - full_mean_r)).abs()).mean(dim=1)
+
+        # Differentiable cepstral MFCC cosine distance
+        pred_cep_n = torch.nn.functional.normalize(pred_s_c @ dct_mat.T, dim=1, eps=1e-6)
+        cep_dist = 1.0 - (pred_cep_n * ref_cep_n).sum(dim=1)
+
+        # Tilt & centroid
+        x_bar = (octw_t * x_oct).sum(dim=1, keepdim=True) / w_sum
+        dx = x_oct - x_bar
+        denom = torch.clamp((octw_t * dx.pow(2)).sum(dim=1), min=1e-6)
+        tilt_err = ((octw_t * dx * oct_diff).sum(dim=1) / denom).abs()
+
+        p_mag = torch.sqrt(torch.clamp(p_lin, min=1e-12)) * (bin_w > 0.08).float()
+        c_pred = (p_mag * freqs_t).sum(dim=1) / torch.clamp(p_mag.sum(dim=1), min=1e-9)
+        cent_err = torch.abs(torch.log2(torch.clamp(c_pred / torch.clamp(c_ref, min=20.0), min=0.1, max=10.0)))
+
+        # Gentle EQ effort (> 7 dB) + anti-cutoff-vs-high-boost fight
+        eq_pen = (
+            torch.relu(phys[:, 5].abs() - 7.0)
+            + torch.relu(phys[:, 8].abs() - 7.0)
+            + torch.relu(phys[:, 11].abs() - 7.0)
+            + torch.relu(phys[:, 14].abs() - 7.0)
+        )
+        fight_pen = (torch.relu(phys[:, 11] - 2.0) + torch.relu(phys[:, 14] - 2.0)) * torch.relu(1.0 - phys[:, 0] / 6000.0)
+
+        total = (
+            1.15 * ltas_mae
+            + 0.45 * fine_l1
+            + 0.18 * stft_proxy
+            + 4.5 * cep_dist
+            + 0.25 * tilt_err
+            + 2.4 * cent_err
+            + float(eq_effort_w) * eq_pen
+            + 0.20 * fight_pen
+        )
+        total.sum().backward()
+        opt.step()
+
+        with torch.no_grad():
+            mi = int(torch.argmin(total).item())
+            cl = float(total[mi].item())
+            if cl < best_loss:
+                best_loss = cl
+                best_phys = phys[mi].cpu().numpy().astype(np.float32)
+                best_ltas = float(ltas_mae[mi].item())
+
+    out_cfg = copy.deepcopy(init_cfg)
+    if best_phys is not None:
+        for i, (nm, _lo, _hi, _lg) in enumerate(spec_dims):
+            out_cfg["sfz"][nm] = round(float(best_phys[i]), 5)
+        out_cfg["sfz"]["eq1_type"] = "lshelf" if use_shelves else "peak"
+        out_cfg["sfz"]["eq4_type"] = "hshelf" if use_shelves else "peak"
+    clean_cfg, _ = vcs.validate_and_clamp(out_cfg)
+    return clean_cfg, {
+        "pred_ltas_mae_db": round(best_ltas, 3),
+        "solved_loss": round(best_loss, 3),
+        "raw_spec_db": raw_s64,
+        "ref_spec_db": ref_s64,
+        "oct_weights": oct_w,
+    }
+
+
 if __name__ == "__main__":
     import time
     t0 = time.perf_counter()

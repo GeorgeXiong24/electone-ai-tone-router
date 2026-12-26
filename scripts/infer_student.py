@@ -22,11 +22,11 @@ import perceptual_eval as pe  # noqa: E402
 def resolve_default_checkpoint():
     """Pick the newest available Student checkpoint in workspace/ai_trainer/models/."""
     mdir = os.path.join(_cache_env.WORKSPACE, "ai_trainer", "models")
-    for name in ("student_v10.pt", "student_v9.pt", "student_v8.pt", "student_v7.pt", "student_phase13.pt", "student_phase12.pt"):
+    for name in ("student_v11.pt", "student_v10.pt", "student_v9.pt", "student_v8.pt", "student_v7.pt", "student_phase13.pt", "student_phase12.pt"):
         p = os.path.join(mdir, name)
         if os.path.isfile(p):
             return p
-    return os.path.join(mdir, "student_v10.pt")
+    return os.path.join(mdir, "student_v11.pt")
 
 
 DEFAULT_CKPT = resolve_default_checkpoint()
@@ -358,7 +358,8 @@ def run_inference(song, ckpt_path=None, report_prefix="v10",
         cleaned_wav = clean_rep["cleaned_wav"]
 
         t_inf0 = time.perf_counter()
-        n_tta = max(1, int(tta_windows)) if arch in ("v9_decoupled", "v10_mert_biquad") else 1
+        is_v10_plus = arch in ("v10_mert_biquad", "v11_mert_biquad")
+        n_tta = max(1, int(tta_windows)) if arch in ("v9_decoupled", "v10_mert_biquad", "v11_mert_biquad") else 1
         x_batch = _extract_tta_inputs(
             cleaned_wav, feat_mean, feat_std, kb_model, use_clap,
             n_win=n_tta, use_mert=use_mert, clap_variant=clap_variant, use_dual_clap=use_dual_clap,
@@ -368,7 +369,7 @@ def run_inference(song, ckpt_path=None, report_prefix="v10",
             s_log, p_pred = model(xt)
             mean_log = s_log.mean(dim=0, keepdim=True)
             probs = torch.softmax(mean_log, dim=1).squeeze(0).cpu().numpy()
-            if arch == "v10_mert_biquad" and len(xt) > 1:
+            if is_v10_plus and len(xt) > 1:
                 w_p = torch.tensor([0.60, 0.20, 0.20], device=device)[:len(xt)].view(-1, 1)
                 w_p = w_p / w_p.sum()
                 p_vec = (w_p * p_pred).sum(dim=0).cpu().numpy()
@@ -378,7 +379,7 @@ def run_inference(song, ckpt_path=None, report_prefix="v10",
 
         # Soft stem routing: normal stem constraint + high-confidence out-of-stem rescue
         # (prevents BS-RoFormer misrouted organ/flute in `guitar` from being hard-masked out)
-        ov_p, ov_r = (0.42, 1.75) if arch == "v10_mert_biquad" else (0.65, 2.8)
+        ov_p, ov_r = (0.42, 1.75) if is_v10_plus else (0.65, 2.8)
         cand_list, masked_probs, rescue_triggered, raw_top_seed = sm.resolve_stem_candidates(
             stem, probs, seed_vocab=seed_vocab, override_prob=ov_p, override_ratio=ov_r,
         )
@@ -405,7 +406,7 @@ def run_inference(song, ckpt_path=None, report_prefix="v10",
             clap_verify_other
             and len(allowed) > 1
             and (
-                (stem == "other" and (arch != "v10_mert_biquad" or top1_p < 0.85 or (top1_p - top2_p) < 0.35))
+                (stem == "other" and (not is_v10_plus or top1_p < 0.85 or (top1_p - top2_p) < 0.35))
                 or rescue_triggered
                 or (stem in ("piano", "guitar") and (top1_p < 0.80 or (top1_p - top2_p) < 0.30))
             )
@@ -416,7 +417,7 @@ def run_inference(song, ckpt_path=None, report_prefix="v10",
                 import mert_encoder as me
                 reg = json.load(open(vcs.SEED_REGISTRY_PATH, encoding="utf-8"))
                 cand_seeds = [x["seed"] for x in top3 if x["seed"] in reg]
-                if stem == "other" and arch != "v10_mert_biquad":
+                if stem == "other" and not is_v10_plus:
                     for extra in seed_vocab:
                         if extra in allowed and extra in reg and extra not in cand_seeds:
                             cand_seeds.append(extra)
@@ -429,9 +430,9 @@ def run_inference(song, ckpt_path=None, report_prefix="v10",
                 ref_mert = me.pooled_embedding(cleaned_wav) if use_mert else None
                 for cs_name in cand_seeds:
                     info = reg[cs_name]
-                    # For v10, render candidate using Student's seed-conditioned params so raw default EQ
+                    # For v10+, render candidate using Student's seed-conditioned params so raw default EQ
                     # differences never unfairly penalize the true instrument!
-                    if arch == "v10_mert_biquad":
+                    if is_v10_plus:
                         with torch.no_grad():
                             f_idx = torch.full((len(xt),), seed_vocab.index(cs_name), dtype=torch.long, device=device)
                             _, p_c = model(xt, seed_idx=f_idx)
@@ -483,7 +484,7 @@ def run_inference(song, ckpt_path=None, report_prefix="v10",
                 xt = torch.from_numpy(x_batch).to(device)
                 forced_idx = torch.full((len(xt),), seed_vocab.index(pred_seed), dtype=torch.long, device=device)
                 _, p_pred_forced = model(xt, seed_idx=forced_idx)
-                if arch == "v10_mert_biquad" and len(xt) > 1:
+                if is_v10_plus and len(xt) > 1:
                     w_p = torch.tensor([0.60, 0.20, 0.20], device=device)[:len(xt)].view(-1, 1)
                     w_p = w_p / w_p.sum()
                     p_vec = (w_p * p_pred_forced).sum(dim=0).cpu().numpy()
@@ -491,21 +492,60 @@ def run_inference(song, ckpt_path=None, report_prefix="v10",
                     p_vec = p_pred_forced.mean(dim=0).cpu().numpy()
 
         voice_cfg = sm.decode_params(p_vec, pred_seed)
+
+        # deep_v11: Dual-Transcriber Best-Alignment (basic-pitch ONNX vs full-clip CQT) +
+        # Multi-Archetype Seed Variant Selection before final 4-band shelf+peak polish!
+        cached_ev = None
+        transcriber_used = "cqt_default"
+        chosen_variant = "default"
+        variant_log = []
+        if arch == "v11_mert_biquad":
+            cached_ev, transcriber_used = vcs.select_best_transcription(
+                song, kb_model, stem, pred_seed, cleaned_wav, voice_cfg, out_sub
+            )
+
+        # Render exact 1-shot baseline on locked events (honest pre-polish before_local_score!)
         build = vcs.compile_and_render(
-            song, kb_model, stem, voice_cfg, out_sub, cached_clean_wav=cleaned_wav
+            song, kb_model, stem, voice_cfg, out_sub,
+            cached_clean_wav=cleaned_wav, cached_events=cached_ev,
         )
         eval_m = pe.evaluate_pair(
             cleaned_wav, build["audition_wav"],
             aligned_phrase=True, apply_eval_reverb=True, use_clap=True, seed_instrument=pred_seed,
         )
+        oneshot_before_ls = float(eval_m["local_score"])
+        oneshot_before_clap = float(eval_m.get("clap_sim") or 0.0)
 
-        # Upgraded prior-regularized trust-region local DSP polish (zero API cost)
+        # Upgraded multi-archetype variant selection + 4-band shelf/peak & closed-form articulation polish
         polish_info = None
         if polish:
+            polish_in_cfg = build["config"]
+            if arch == "v11_mert_biquad":
+                chosen_variant, v_cfg, variant_log = tl.select_best_seed_variant(
+                    song, kb_model, stem, build["config"], cleaned_wav, out_sub,
+                    cached_events=build.get("events"), clap_variant=clap_variant, use_mert=use_mert,
+                )
+                polish_in_cfg = v_cfg
             p_b, p_m, polish_info = tl.trust_region_polish(
-                song, kb_model, stem, build["config"], cleaned_wav, out_sub,
-                cached_events=build.get("events"), max_evals=polish_evals, prior_weight=1.2,
+                song, kb_model, stem, polish_in_cfg, cleaned_wav, out_sub,
+                cached_events=build.get("events"),
+                max_evals=max(10, int(polish_evals)) if arch == "v11_mert_biquad" else polish_evals,
+                prior_weight=0.8 if arch == "v11_mert_biquad" else 1.2,
             )
+            # Keep true 1-shot baseline in polish_info so before->after reflects full v11 gain honestly
+            if arch == "v11_mert_biquad":
+                # Guard against variant+polish ever scoring below clean 1-shot baseline
+                if float(p_m["local_score"]) < oneshot_before_ls - 0.5 and not eval_m.get("clipping"):
+                    p_b, p_m = build, eval_m
+                    chosen_variant = "default"
+                polish_info["before_local_score"] = round(oneshot_before_ls, 2)
+                polish_info["after_local_score"] = round(float(p_m["local_score"]), 2)
+                polish_info["delta_local_score"] = round(float(p_m["local_score"]) - oneshot_before_ls, 2)
+                polish_info["before_clap"] = round(oneshot_before_clap, 4)
+                polish_info["after_clap"] = round(float(p_m.get("clap_sim") or 0.0), 4)
+                polish_info["seed_variant"] = chosen_variant
+                polish_info["transcriber"] = transcriber_used
+
             if p_b["sfz_path"] != build["sfz_path"] and os.path.isfile(p_b["sfz_path"]):
                 shutil.copy2(p_b["sfz_path"], build["sfz_path"])
                 shutil.copy2(p_b["audition_wav"], build["audition_wav"])
@@ -522,6 +562,9 @@ def run_inference(song, ckpt_path=None, report_prefix="v10",
             "loud_active_pct": loud_pct,
             "infer_time_ms": infer_ms,
             "predicted_seed": pred_seed,
+            "seed_variant": chosen_variant,
+            "transcriber": transcriber_used,
+            "variant_candidates": variant_log,
             "top3_seeds": top3,
             "voice_config": build["config"],
             "sfz_path": build["sfz_path"],

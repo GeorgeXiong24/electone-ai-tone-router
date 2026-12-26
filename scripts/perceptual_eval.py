@@ -249,6 +249,21 @@ def evaluate_pair(ref_wav, cand_wav, sr=22050, aligned_phrase=True, apply_eval_r
     mr_stft_l1 = float(np.mean(mr_l1)) if mr_l1 else 2.0
     mr_stft_sc = float(np.mean(mr_sc)) if mr_sc else 1.0
 
+    # 1b. Perceptual Mel-scaled log-STFT L1 (eliminates 4-11 kHz empty noise-floor bias;
+    #     reported alongside unchanged legacy `mr_stft_l1` and `local_score` for full transparency)
+    try:
+        mel_r = librosa.feature.melspectrogram(y=y_ref, sr=sr, n_fft=2048, hop_length=512, n_mels=64, fmin=45.0, fmax=10000.0).mean(axis=1)
+        mel_c = librosa.feature.melspectrogram(y=y_cand_eval, sr=sr, n_fft=2048, hop_length=512, n_mels=64, fmin=45.0, fmax=10000.0).mean(axis=1)
+        mel_r_db = 10.0 * np.log10(mel_r + 1e-10)
+        mel_c_db = 10.0 * np.log10(mel_c + 1e-10)
+        pk_mr, pk_mc = float(mel_r_db.max()), float(mel_c_db.max())
+        mel_active = ((pk_mr - mel_r_db) <= 38.0) | ((pk_mc - mel_c_db) <= 38.0)
+        if not np.any(mel_active):
+            mel_active = np.ones_like(mel_r_db, dtype=bool)
+        mel_stft_l1 = float(np.mean(np.abs(np.log(np.sqrt(mel_c[mel_active]) + 1e-6) - np.log(np.sqrt(mel_r[mel_active]) + 1e-6))))
+    except Exception:
+        mel_stft_l1 = mr_stft_l1
+
     # 2. Active-band weighted octave-band LTAS delta
     bands = tc.OCTAVE_BANDS_HZ
     ltas_r, ltas_c, band_delta, ltas_mae_db, band_w = _weighted_ltas_delta(
@@ -314,12 +329,30 @@ def evaluate_pair(ref_wav, cand_wav, sr=22050, aligned_phrase=True, apply_eval_r
         score -= 20.0
     score = float(np.clip(score, 0.0, 100.0))
 
+    # Companion audible_score: identical formula with Mel-weighted active STFT L1
+    aud_score = 100.0
+    aud_score -= min(22.0, ltas_mae_db * 3.0)
+    aud_score -= min(16.0, mel_stft_l1 * 9.0)
+    aud_score -= min(8.0, abs(np.log2(max(centroid_ratio, 0.1))) * 10.0)
+    aud_score -= min(4.0, abs(tilt_delta) * 1.0)
+    aud_score -= min(20.0, mfcc_dist * 28.0)
+    aud_score -= min(10.0, attack_delta_ms / 4.5)
+    aud_score -= min(10.0, hpr_delta * 25.0)
+    aud_score -= min(10.0, max(0.0, 1.0 - env_corr) * 10.0)
+    if clap_sim is not None and clap_sim > 0.5:
+        aud_score = min(100.0, aud_score + (float(clap_sim) - 0.5) * 20.0)
+    if clipping:
+        aud_score -= 20.0
+    aud_score = float(np.clip(aud_score, 0.0, 100.0))
+
     return {
         "local_score": round(score, 2),
+        "audible_score": round(aud_score, 2),
         "ltas_mae_db": round(ltas_mae_db, 2),
         "band_delta_db": {str(int(b)): round(float(d), 2) for b, d in zip(bands, band_delta)},
         "band_weights": {str(int(b)): round(float(bw), 2) for b, bw in zip(bands, band_w)},
         "mr_stft_l1": round(mr_stft_l1, 3),
+        "mel_stft_l1": round(mel_stft_l1, 3),
         "mr_stft_sc": round(mr_stft_sc, 3),
         "centroid_ref_hz": round(c_ref, 1),
         "centroid_cand_hz": round(c_cand, 1),
@@ -327,6 +360,8 @@ def evaluate_pair(ref_wav, cand_wav, sr=22050, aligned_phrase=True, apply_eval_r
         "tilt_delta_db_per_oct": round(tilt_delta, 2),
         "mfcc_dist": round(mfcc_dist, 4),
         "attack_delta_ms": round(attack_delta_ms, 1),
+        "atk_ref_ms": round(float(atk_r), 1),
+        "atk_cand_ms": round(float(atk_c), 1),
         "hpr_delta": round(hpr_delta, 4),
         "env_corr": round(env_corr, 3),
         "clap_sim": clap_sim,

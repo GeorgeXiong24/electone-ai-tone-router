@@ -33,15 +33,21 @@ PARAM_BOUNDS = {
         "hpf_hz": (20.0, 500.0),
         "fil_veltrack": (0.0, 3600.0),
         "amp_veltrack": (10.0, 100.0),
-        "ampeg_attack": (0.001, 0.08),
-        "ampeg_release": (0.08, 1.2),
+        "ampeg_attack": (0.001, 0.25),
+        "ampeg_release": (0.08, 1.4),
         "resonance": (0.0, 6.0),
-        "eq1_freq": (60.0, 350.0),
-        "eq1_db": (-10.0, 10.0),
-        "eq2_freq": (350.0, 2500.0),
-        "eq2_db": (-10.0, 10.0),
-        "eq3_freq": (2500.0, 9000.0),
-        "eq3_db": (-10.0, 12.0),
+        "eq1_freq": (55.0, 400.0),
+        "eq1_bw": (0.4, 3.0),
+        "eq1_db": (-12.0, 12.0),
+        "eq2_freq": (280.0, 2600.0),
+        "eq2_bw": (0.4, 3.0),
+        "eq2_db": (-12.0, 12.0),
+        "eq3_freq": (1600.0, 9000.0),
+        "eq3_bw": (0.4, 3.0),
+        "eq3_db": (-12.0, 14.0),
+        "eq4_freq": (1800.0, 10000.0),
+        "eq4_bw": (0.5, 2.5),
+        "eq4_db": (-12.0, 14.0),
         "lfo_vibrato_cents": (0.0, 25.0),
         "lfo_vibrato_hz": (3.5, 6.5),
     },
@@ -50,6 +56,7 @@ PARAM_BOUNDS = {
 DEFAULT_CONFIG = {
     "engine": "anchor_sfz",
     "seed_instrument": "none",
+    "seed_variant": "default",
     "cleaning": {
         "bleed_strength": 0.50,
         "hpss_keep_percussive": 0.35,
@@ -69,12 +76,20 @@ DEFAULT_CONFIG = {
         "ampeg_attack": 0.003,
         "ampeg_release": 0.30,
         "resonance": 0.5,
+        "eq1_type": "peak",
         "eq1_freq": 110.0,
+        "eq1_bw": 1.0,
         "eq1_db": 0.0,
         "eq2_freq": 750.0,
+        "eq2_bw": 1.0,
         "eq2_db": 0.0,
         "eq3_freq": 4000.0,
+        "eq3_bw": 1.0,
         "eq3_db": 0.0,
+        "eq4_type": "hshelf",
+        "eq4_freq": 5500.0,
+        "eq4_bw": 1.0,
+        "eq4_db": 0.0,
         "lfo_vibrato_cents": 0.0,
         "lfo_vibrato_hz": 5.0,
     },
@@ -117,6 +132,18 @@ def validate_and_clamp(cfg):
         seed = "none"
     out["seed_instrument"] = seed
 
+    svar = cfg.get("seed_variant", "default")
+    out["seed_variant"] = str(svar) if isinstance(svar, str) and svar.strip() else "default"
+
+    # Preserve discrete EQ band filter types (peak / lshelf / hshelf)
+    src_sfz_raw = cfg.get("sfz") if isinstance(cfg.get("sfz"), dict) else {}
+    for tk, allowed_t, def_t in (
+        ("eq1_type", ("peak", "lshelf"), "peak"),
+        ("eq4_type", ("peak", "hshelf"), "hshelf"),
+    ):
+        tv = str(src_sfz_raw.get(tk, def_t)).lower().strip()
+        out["sfz"][tk] = tv if tv in allowed_t else def_t
+
     for sec, bounds_map in PARAM_BOUNDS.items():
         src_sec = cfg.get(sec)
         if not isinstance(src_sec, dict):
@@ -136,35 +163,37 @@ def validate_and_clamp(cfg):
                 val = float(np.clip(val, lo, hi))
             out[sec][key] = round(val, 5)
 
-    # Instrument-preserving bounds for seed_sfz so EQ/filter sculpts color without destroying identity
+    # Instrument-preserving bounds for seed_sfz (v11: allow darker cutoffs & 4-band shelf/peak sculpting)
     if out["engine"] == "seed_sfz":
         if out["seed_instrument"] in ("violin", "strings_ensemble", "flute"):
-            min_cut = 4500.0
+            min_cut = 2800.0
         elif out["seed_instrument"] == "trumpet":
-            min_cut = 3500.0
-        elif out["seed_instrument"] == "electric_piano":
-            min_cut = 1400.0
+            min_cut = 2000.0
+        elif out["seed_instrument"] in ("electric_piano", "organ"):
+            min_cut = 900.0
         elif out["seed_instrument"] in ("piano", "acoustic_guitar", "saxophone"):
-            min_cut = 3000.0
-        elif out["seed_instrument"] in ("electric_guitar", "organ"):
-            min_cut = 2400.0
+            min_cut = 1400.0
+        elif out["seed_instrument"] == "electric_guitar":
+            min_cut = 1200.0
+        elif out["seed_instrument"] == "bass":
+            min_cut = 550.0
         else:
-            min_cut = 1500.0
+            min_cut = 900.0
         if out["sfz"]["cutoff_hz"] < min_cut:
             out["sfz"]["cutoff_hz"] = min_cut
             clamped.append("sfz.cutoff_hz (anti-muffle)")
-        for eq_k in ("eq1_db", "eq2_db", "eq3_db"):
+        for eq_k in ("eq1_db", "eq2_db", "eq3_db", "eq4_db"):
             v = out["sfz"][eq_k]
-            hi_eq = 12.0 if (out["seed_instrument"] == "electric_piano" and eq_k == "eq3_db") else 9.0
-            if v < -9.0 or v > hi_eq:
-                out["sfz"][eq_k] = float(np.clip(v, -9.0, hi_eq))
+            hi_eq = 14.0 if (out["seed_instrument"] == "electric_piano" and eq_k in ("eq3_db", "eq4_db")) else 12.0
+            if v < -12.0 or v > hi_eq:
+                out["sfz"][eq_k] = float(np.clip(v, -12.0, hi_eq))
                 clamped.append(f"sfz.{eq_k} (seed-bounds)")
         if out["seed_instrument"] in ("violin", "strings_ensemble", "flute", "trumpet"):
-            if out["sfz"]["eq3_db"] < -6.0:
-                out["sfz"]["eq3_db"] = -6.0
+            if out["sfz"]["eq3_db"] < -8.0:
+                out["sfz"]["eq3_db"] = -8.0
                 clamped.append("sfz.eq3_db (preserve-air)")
-            if out["sfz"]["eq1_db"] > 3.0:
-                out["sfz"]["eq1_db"] = 3.0
+            if out["sfz"]["eq1_db"] > 4.0:
+                out["sfz"]["eq1_db"] = 4.0
                 clamped.append("sfz.eq1_db (no-rumble)")
     else:
         min_cut = 2200.0
@@ -239,7 +268,7 @@ def _write_seed_sfz_from_cfg(out_sfz, seed_sfz_path, sfz_cfg, keyboard, volume_d
     strip_prefixes = (
         "default_path=", "cutoff=", "fil_type=", "fil_veltrack=",
         "fil2_type=", "cutoff2=",
-        "resonance=", "eq1_", "eq2_", "eq3_",
+        "resonance=", "eq1_", "eq2_", "eq3_", "eq4_",
         "lfo01_pitch=", "lfo01_freq=",
         "<control>", "<global>",
     )
@@ -287,10 +316,19 @@ def _write_seed_sfz_from_cfg(out_sfz, seed_sfz_path, sfz_cfg, keyboard, volume_d
         f"cutoff2={sfz_cfg.get('hpf_hz', 35.0):g}",
         f"ampeg_attack={sfz_cfg['ampeg_attack']:g}",
         f"ampeg_release={sfz_cfg['ampeg_release']:g}",
-        f"eq1_freq={sfz_cfg.get('eq1_freq', 110.0):g} eq1_bw=1.0 eq1_gain={sfz_cfg['eq1_db']:.2f}",
-        f"eq2_freq={sfz_cfg.get('eq2_freq', 750.0):g} eq2_bw=1.0 eq2_gain={sfz_cfg['eq2_db']:.2f}",
-        f"eq3_freq={sfz_cfg.get('eq3_freq', 4000.0):g} eq3_bw=1.0 eq3_gain={sfz_cfg['eq3_db']:.2f}",
+        (
+            (f"eq1_type={sfz_cfg['eq1_type']} " if sfz_cfg.get("eq1_type", "peak") != "peak" else "")
+            + f"eq1_freq={sfz_cfg.get('eq1_freq', 110.0):g} eq1_bw={sfz_cfg.get('eq1_bw', 1.0):g} eq1_gain={sfz_cfg['eq1_db']:.2f}"
+        ),
+        f"eq2_freq={sfz_cfg.get('eq2_freq', 750.0):g} eq2_bw={sfz_cfg.get('eq2_bw', 1.0):g} eq2_gain={sfz_cfg['eq2_db']:.2f}",
+        f"eq3_freq={sfz_cfg.get('eq3_freq', 4000.0):g} eq3_bw={sfz_cfg.get('eq3_bw', 1.0):g} eq3_gain={sfz_cfg['eq3_db']:.2f}",
     ]
+    if abs(float(sfz_cfg.get("eq4_db", 0.0))) > 0.05:
+        eq4_t = sfz_cfg.get("eq4_type", "hshelf")
+        header.append(
+            (f"eq4_type={eq4_t} " if eq4_t != "peak" else "")
+            + f"eq4_freq={sfz_cfg.get('eq4_freq', 5500.0):g} eq4_bw={sfz_cfg.get('eq4_bw', 1.0):g} eq4_gain={float(sfz_cfg.get('eq4_db', 0.0)):.2f}"
+        )
     if vib_cents > 0.1:
         header += [
             f"lfo01_pitch={vib_cents:.2f}",
@@ -548,6 +586,57 @@ def _transcribe_stem_phrase(cleaned_wav, stem, seed_instrument, kb_cn="右手"):
     return _pitch_match_events(_phrase_for_keyboard(kb_cn, seed_instrument=seed_instrument), target_midi, seed_instrument)
 
 
+def select_best_transcription(song, keyboard, stem, seed_instrument, cleaned_wav, cfg_template, work_dir):
+    """Dual-Transcriber Best-Alignment (deep_v11): pick tighter MIDI phrase between basic-pitch ONNX and CQT/YIN.
+
+    Only affects the temporary audition phrase used to compare/shape the SFZ patch against
+    the real stem (~200 ms total). Bass stems keep physical `yin` F0 tracking which avoids
+    sub-bass octave double-triggering; non-bass stems compare `basic-pitch` vs full-clip CQT
+    using real rendered alignment (`local_score` + `env_corr` + `attack_delta_ms`).
+    """
+    kb_cn = _KB_MAP.get(keyboard, "右手")
+    ev_cqt = _transcribe_stem_phrase(cleaned_wav, stem, seed_instrument, kb_cn=kb_cn)
+    if stem == "bass" or seed_instrument == "bass":
+        return ev_cqt, "yin_bass"
+    try:
+        import perceptual_eval as pe
+        import midi_transcriber as mt
+        y22 = pe._load_active_slice(cleaned_wav, sr=22050, max_sec=5.0)
+        lo, hi = _SEED_MIDI_BOUNDS.get(seed_instrument, (36, 96))
+        is_mono = seed_instrument in ("flute", "trumpet", "saxophone", "violin")
+        ev_bp = mt.transcribe_audio_basic_pitch(y22, min_midi=lo, max_midi=hi, monophonic=is_mono)
+        if not ev_bp or len(ev_bp) < 2:
+            return ev_cqt, "cqt_fallback"
+
+        t_dir = os.path.join(work_dir, "_transcribe_ab")
+        b_cqt = compile_and_render(
+            song, keyboard, stem, cfg_template, os.path.join(t_dir, "cqt"),
+            cached_clean_wav=cleaned_wav, cached_events=ev_cqt,
+        )
+        b_bp = compile_and_render(
+            song, keyboard, stem, cfg_template, os.path.join(t_dir, "bp"),
+            cached_clean_wav=cleaned_wav, cached_events=ev_bp,
+        )
+        m_cqt = pe.evaluate_pair(
+            cleaned_wav, b_cqt["audition_wav"],
+            aligned_phrase=True, apply_eval_reverb=True, use_clap=False, seed_instrument=seed_instrument,
+        )
+        m_bp = pe.evaluate_pair(
+            cleaned_wav, b_bp["audition_wav"],
+            aligned_phrase=True, apply_eval_reverb=True, use_clap=False, seed_instrument=seed_instrument,
+        )
+        import shutil
+        shutil.rmtree(t_dir, ignore_errors=True)
+        # Prefer basic-pitch whenever it improves or matches alignment cleanly
+        sc_cqt = float(m_cqt["local_score"]) + 4.0 * float(m_cqt["env_corr"])
+        sc_bp = float(m_bp["local_score"]) + 4.0 * float(m_bp["env_corr"])
+        if sc_bp >= sc_cqt - 0.3 and not m_bp.get("clipping"):
+            return ev_bp, "basic_pitch_onnx"
+        return ev_cqt, "full_cqt"
+    except Exception:
+        return ev_cqt, "cqt_fallback"
+
+
 def compile_and_render(song, keyboard, stem, cfg, iter_dir,
                        cached_clean_wav=None, cached_anchors=None,
                        cached_target_midi=None, cached_events=None):
@@ -585,12 +674,20 @@ def compile_and_render(song, keyboard, stem, cfg, iter_dir,
         if seed_name not in registry:
             raise ValueError(f"Unknown seed_instrument: {seed_name}")
         seed_info = registry[seed_name]
+        svar = clean_cfg.get("seed_variant", "default")
+        v_map = seed_info.get("variants", {}) if isinstance(seed_info.get("variants"), dict) else {}
+        if svar and svar != "default" and svar in v_map:
+            src_sfz = v_map[svar]["sfz_path"]
+            src_vol = float(v_map[svar].get("volume_db", seed_info.get("volume_db", 0.0)))
+        else:
+            src_sfz = seed_info["sfz_path"]
+            src_vol = float(seed_info.get("volume_db", 0.0))
         _write_seed_sfz_from_cfg(
             sfz_path,
-            seed_info["sfz_path"],
+            src_sfz,
             clean_cfg["sfz"],
             kb_cn,
-            volume_db=float(seed_info.get("volume_db", 0.0)),
+            volume_db=src_vol,
         )
 
         if cached_events is not None:
