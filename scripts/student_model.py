@@ -65,6 +65,58 @@ def allowed_seeds_for_stem(stem, seed_vocab=None):
     return [s for s in vocab if s != "bass"]
 
 
+def resolve_stem_candidates(stem, raw_probs, seed_vocab=None,
+                            override_prob=0.65, override_ratio=2.8):
+    """Soft stem routing: enforce strict stem prior normally, but allow high-confidence
+    out-of-stem rescue when BS-RoFormer dumps a sustained wind/brass/organ instrument
+    (e.g. pipe organ or flute) into `guitar` or `piano` stems.
+
+    Returns `(candidate_seeds, masked_probs, rescue_triggered, raw_top_seed)`.
+    """
+    vocab = list(seed_vocab) if seed_vocab is not None else list(SEED_VOCAB)
+    probs = np.asarray(raw_probs, dtype=np.float64)
+    if stem == "bass":
+        allowed = allowed_seeds_for_stem("bass", vocab)
+        mp = np.array([probs[i] if vocab[i] in allowed else 0.0 for i in range(len(vocab))], dtype=np.float64)
+        mp = mp / mp.sum() if mp.sum() > 0 else np.array([1.0 if vocab[i] in allowed else 0.0 for i in range(len(vocab))])
+        return allowed, mp, False, "bass"
+
+    strict = allowed_seeds_for_stem(stem, vocab)
+    nb_probs = np.array([probs[i] if vocab[i] != "bass" else 0.0 for i in range(len(vocab))], dtype=np.float64)
+    if nb_probs.sum() > 0:
+        nb_probs /= nb_probs.sum()
+    raw_top_idx = int(np.argmax(nb_probs))
+    raw_top_seed = vocab[raw_top_idx]
+    raw_top_p = float(nb_probs[raw_top_idx])
+
+    strict_set = set(strict)
+    strict_max_p = max((float(nb_probs[i]) for i, s in enumerate(vocab) if s in strict_set), default=0.0)
+    # Only rescue guitar/piano into clearly distinct wind/bowed/organ families (avoids guitar<->ep confusion)
+    rescue_pool = {"organ", "flute", "violin", "strings_ensemble", "trumpet", "saxophone"}
+    rescue = (
+        stem in ("guitar", "piano")
+        and raw_top_seed not in strict_set
+        and raw_top_seed in rescue_pool
+        and raw_top_p >= float(override_prob)
+        and raw_top_p >= float(override_ratio) * max(strict_max_p, 1e-6)
+    )
+    if rescue:
+        cand_seeds = [raw_top_seed] + [s for s in strict if s != raw_top_seed]
+        cand_set = set(cand_seeds)
+        mp = np.array([nb_probs[i] if vocab[i] in cand_set else 0.0 for i in range(len(vocab))], dtype=np.float64)
+    else:
+        cand_seeds = strict
+        mp = np.array([nb_probs[i] if vocab[i] in strict_set else 0.0 for i in range(len(vocab))], dtype=np.float64)
+
+    if mp.sum() > 0:
+        mp /= mp.sum()
+    else:
+        for i, s in enumerate(vocab):
+            if s in cand_seeds:
+                mp[i] = 1.0 / max(1, len(cand_seeds))
+    return cand_seeds, mp, rescue, raw_top_seed
+
+
 def _effective_bounds(param_name, seed_name):
     lo, hi = vcs.PARAM_BOUNDS["sfz"][param_name]
     if param_name == "cutoff_hz":
@@ -246,3 +298,166 @@ class VoiceConfigStudent(nn.Module):
         else:
             param_pred = torch.sigmoid(delta_raw)
         return seed_logits, param_pred
+
+
+class VoiceConfigStudentV9(nn.Module):
+    """Decoupled deep_v9 Audio-Native Voice-Config Student.
+
+    Keeps the exact 599-dim input layout `[acoustic_norm(84), clap(512), kb_oh(3)]`
+    and solves deep_v8's two empirical failure modes discovered in 5-fold CV:
+      1. SeedClassifier branch:
+         - Removes `kb_role` shortcut and synthetic 1-library domain overfitting.
+         - Anchors logits on tri-prototype CLAP cosine similarity (fold-train real
+           audio centroids + frozen multi-prompt CLAP text prototypes + neutral SFZ
+           audio prototypes), plus a compact low-rank acoustic+CLAP residual adapter.
+      2. ParamRegressor branch (100% gradient-decoupled via `seed_logits.detach()`):
+         - Computes explicit `ac_delta = x_ac - seed_neutral_ac_norm[seed]`.
+         - Combines Empirical-Bayes shrunk per-seed logit priors (`seed_prior_logits`),
+           a convex Ridge-initialized skip-linear layer on `ac_delta`, and a small
+           nonlinear preference-refined residual MLP.
+    """
+
+    def __init__(self, n_seeds=len(SEED_VOCAB), n_params=len(PARAM_NAMES),
+                 hidden=64, dropout=0.35, seed_vocab=None,
+                 clap_text_protos=None, seed_real_clap=None,
+                 seed_neutral_clap=None, seed_neutral_ac_norm=None,
+                 seed_prior_logits=None):
+        super().__init__()
+        self.use_clap = True
+        self.in_dim = FUSED_IN_DIM
+        self.residual_params = True
+        self.n_seeds = int(n_seeds)
+        self.n_params = int(n_params)
+        self.hidden = int(hidden)
+        self.dropout = float(dropout)
+
+        vocab = list(seed_vocab) if seed_vocab is not None else list(SEED_VOCAB)[:n_seeds]
+
+        def _buf(arr, shape):
+            if arr is None:
+                return torch.zeros(shape, dtype=torch.float32)
+            return torch.from_numpy(np.asarray(arr, dtype=np.float32))
+
+        self.register_buffer("clap_text_protos", _buf(clap_text_protos, (n_seeds, CLAP_DIM)))
+        self.register_buffer("seed_real_clap", _buf(seed_real_clap, (n_seeds, CLAP_DIM)))
+        self.register_buffer("seed_neutral_clap", _buf(seed_neutral_clap, (n_seeds, CLAP_DIM)))
+        self.register_buffer("seed_neutral_ac_norm", _buf(seed_neutral_ac_norm, (n_seeds, ACOUSTIC_DIM)))
+
+        if seed_prior_logits is None:
+            base_mat = np.stack([default_param_vec(s) for s in vocab], axis=0).astype(np.float32)
+            base_clip = np.clip(base_mat, 0.03, 0.97)
+            base_logits = np.log(base_clip / (1.0 - base_clip)).astype(np.float32)
+            self.register_buffer("seed_prior_logits", torch.from_numpy(base_logits))
+        else:
+            self.register_buffer("seed_prior_logits", _buf(seed_prior_logits, (n_seeds, n_params)))
+
+        # --- Branch 1: Prototype-Anchored Seed Classifier (NO kb_role) ---
+        # Initialized at calibrated 5-fold optimal blend: 18 * (0.60*real + 0.35*text + 0.05*aud)
+        self.tau_real = nn.Parameter(torch.tensor(10.8, dtype=torch.float32))
+        self.tau_text = nn.Parameter(torch.tensor(6.3, dtype=torch.float32))
+        self.tau_aud = nn.Parameter(torch.tensor(0.9, dtype=torch.float32))
+        self.anchor_bias = nn.Parameter(torch.zeros(n_seeds, dtype=torch.float32))
+
+        # Low-rank strongly-regularized real-domain residual adapter
+        self.seed_ac_linear = nn.Sequential(
+            nn.Dropout(dropout),
+            nn.Linear(ACOUSTIC_DIM, n_seeds),
+        )
+        nn.init.zeros_(self.seed_ac_linear[1].weight)
+        nn.init.zeros_(self.seed_ac_linear[1].bias)
+
+        adapter_dim = max(24, hidden // 2)
+        self.seed_clap_adapter = nn.Sequential(
+            nn.Dropout(min(0.50, dropout + 0.10)),
+            nn.Linear(CLAP_DIM, adapter_dim),
+            nn.LayerNorm(adapter_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(adapter_dim, n_seeds),
+        )
+        nn.init.normal_(self.seed_clap_adapter[-1].weight, mean=0.0, std=0.01)
+        nn.init.zeros_(self.seed_clap_adapter[-1].bias)
+
+        # --- Branch 2: Gradient-Decoupled Seed-Relative Parameter Regressor ---
+        self.seed_param_bias = nn.Parameter(torch.zeros(n_seeds, n_params, dtype=torch.float32))
+        # Direct skip-linear path on ac_delta (warm-started from Ridge regression)
+        self.param_linear = nn.Linear(ACOUSTIC_DIM, n_params)
+        nn.init.zeros_(self.param_linear.weight)
+        nn.init.zeros_(self.param_linear.bias)
+
+        # Compact nonlinear residual MLP for seed/kb/preference interactions
+        mlp_in = ACOUSTIC_DIM + n_seeds + KB_DIM
+        self.param_mlp = nn.Sequential(
+            nn.LayerNorm(mlp_in),
+            nn.Dropout(dropout),
+            nn.Linear(mlp_in, hidden),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden, n_params),
+        )
+        nn.init.normal_(self.param_mlp[-1].weight, mean=0.0, std=0.005)
+        nn.init.zeros_(self.param_mlp[-1].bias)
+
+    def forward(self, x, seed_idx=None):
+        x_ac = x[:, :ACOUSTIC_DIM]
+        x_clap_raw = x[:, ACOUSTIC_DIM:ACOUSTIC_DIM + CLAP_DIM]
+        x_kb = x[:, ACOUSTIC_DIM + CLAP_DIM:]
+        x_clap = torch.nn.functional.normalize(x_clap_raw, dim=-1, eps=1e-6)
+
+        # 1. Prototype-anchored seed classification
+        sim_real = x_clap @ self.seed_real_clap.t()
+        sim_text = x_clap @ self.clap_text_protos.t()
+        sim_aud = x_clap @ self.seed_neutral_clap.t()
+        tr = torch.clamp(self.tau_real, 0.0, 30.0)
+        tt = torch.clamp(self.tau_text, 0.0, 30.0)
+        ta = torch.clamp(self.tau_aud, 0.0, 15.0)
+        proto_logits = tr * sim_real + tt * sim_text + ta * sim_aud + self.anchor_bias
+        seed_logits = proto_logits + self.seed_ac_linear(x_ac) + self.seed_clap_adapter(x_clap)
+
+        # 2. Gradient-decoupled seed-relative parameter regression
+        if seed_idx is not None:
+            seed_cond = torch.nn.functional.one_hot(seed_idx.long(), num_classes=self.n_seeds).float()
+        else:
+            seed_cond = torch.softmax(seed_logits.detach(), dim=-1)
+
+        neutral_ac = seed_cond @ self.seed_neutral_ac_norm
+        ac_delta = x_ac - neutral_ac
+
+        base_logit = seed_cond @ (self.seed_prior_logits + self.seed_param_bias)
+        lin_delta = self.param_linear(ac_delta)
+        mlp_delta = self.param_mlp(torch.cat([ac_delta, seed_cond, x_kb], dim=-1))
+        param_pred = torch.sigmoid(base_logit + lin_delta + mlp_delta)
+        return seed_logits, param_pred
+
+
+def build_student_from_ckpt(ckpt, device="cpu"):
+    """Instantiate legacy, v7/v8, or v9_decoupled Student model from a saved checkpoint dict."""
+    seed_vocab = ckpt["seed_vocab"]
+    param_names = ckpt.get("param_names", PARAM_NAMES)
+    arch = ckpt.get("arch", "v8")
+    if arch == "v9_decoupled":
+        model = VoiceConfigStudentV9(
+            n_seeds=len(seed_vocab),
+            n_params=len(param_names),
+            hidden=int(ckpt.get("hidden", 64)),
+            dropout=float(ckpt.get("dropout", 0.35)),
+            seed_vocab=seed_vocab,
+        ).to(device)
+    else:
+        use_clap = bool(ckpt.get("use_clap", False))
+        in_dim = int(ckpt.get("in_dim", FUSED_IN_DIM if use_clap else LEGACY_IN_DIM))
+        dropout = float(ckpt.get("dropout", 0.25 if use_clap else 0.15))
+        residual_params = bool(ckpt.get("residual_params", False))
+        model = VoiceConfigStudent(
+            in_dim=in_dim,
+            n_seeds=len(seed_vocab),
+            n_params=len(param_names),
+            hidden=int(ckpt.get("hidden", 384)),
+            use_clap=use_clap,
+            dropout=dropout,
+            residual_params=residual_params,
+            seed_vocab=seed_vocab,
+        ).to(device)
+    model.load_state_dict(ckpt["model_state"])
+    model.eval()
+    return model

@@ -22,11 +22,11 @@ import perceptual_eval as pe  # noqa: E402
 def resolve_default_checkpoint():
     """Pick the newest available Student checkpoint in workspace/ai_trainer/models/."""
     mdir = os.path.join(_cache_env.WORKSPACE, "ai_trainer", "models")
-    for name in ("student_v8.pt", "student_v7.pt", "student_phase13.pt", "student_phase12.pt"):
+    for name in ("student_v9.pt", "student_v8.pt", "student_v7.pt", "student_phase13.pt", "student_phase12.pt"):
         p = os.path.join(mdir, name)
         if os.path.isfile(p):
             return p
-    return os.path.join(mdir, "student_v8.pt")
+    return os.path.join(mdir, "student_v9.pt")
 
 
 DEFAULT_CKPT = resolve_default_checkpoint()
@@ -188,9 +188,49 @@ def assign_song_keyboards(active_stems, stem_stats):
     return kb_assign
 
 
-def run_inference(song, ckpt_path=None, report_prefix="v8",
+def _extract_tta_inputs(cleaned_wav, feat_mean, feat_std, kb_model, use_clap, n_win=3):
+    """Extract up to `n_win` loudest non-overlapping 4.5s Student input vectors (TTA)."""
+    import librosa
+    y, sr = librosa.load(cleaned_wav, sr=22050, mono=True)
+    win = int(4.5 * sr)
+    if len(y) <= win or n_win <= 1:
+        segs = [y]
+    else:
+        hop = int(2.0 * sr)
+        cands = []
+        for i in range(0, len(y) - win + 1, hop):
+            rms = float(np.sqrt(np.mean(y[i:i + win] ** 2)))
+            cands.append((rms, i))
+        cands.sort(reverse=True)
+        chosen = []
+        for _rms, i in cands:
+            if all(abs(i - j) >= win // 2 for j in chosen):
+                chosen.append(i)
+            if len(chosen) >= n_win:
+                break
+        if not chosen:
+            chosen = [0]
+        segs = [y[i:i + win] for i in chosen]
+
+    kb_oh = sm.KB_TO_OH[kb_model]
+    rows = []
+    for seg in segs:
+        feat = af.extract_features(seg, sr=sr)
+        x_norm = (feat - feat_mean) / feat_std
+        if use_clap:
+            import clap_scorer
+            c_emb = clap_scorer.audio_embedding(seg.astype(np.float32), sr=sr)
+            if c_emb is None:
+                c_emb = np.zeros(sm.CLAP_DIM, dtype=np.float32)
+            rows.append(np.concatenate([x_norm, c_emb, kb_oh]).astype(np.float32))
+        else:
+            rows.append(np.concatenate([x_norm, kb_oh]).astype(np.float32))
+    return np.stack(rows, axis=0)
+
+
+def run_inference(song, ckpt_path=None, report_prefix="v9",
                   clap_verify_other=True, polish=True, polish_evals=8,
-                  cross_bleed_gate=True):
+                  cross_bleed_gate=True, tta_windows=3):
     import teacher_loop as tl
     ckpt_path = ckpt_path or resolve_default_checkpoint()
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
@@ -199,18 +239,10 @@ def run_inference(song, ckpt_path=None, report_prefix="v8",
     seed_vocab = ckpt["seed_vocab"]
 
     use_clap = bool(ckpt.get("use_clap", False))
-    in_dim = int(ckpt.get("in_dim", sm.FUSED_IN_DIM if use_clap else sm.LEGACY_IN_DIM))
-    dropout = float(ckpt.get("dropout", 0.25 if use_clap else 0.15))
-    residual_params = bool(ckpt.get("residual_params", False))
+    residual_params = bool(ckpt.get("residual_params", False) or ckpt.get("arch") == "v9_decoupled")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = sm.VoiceConfigStudent(
-        in_dim=in_dim, n_seeds=len(seed_vocab), n_params=len(ckpt["param_names"]),
-        hidden=int(ckpt.get("hidden", 384)), use_clap=use_clap, dropout=dropout,
-        residual_params=residual_params, seed_vocab=seed_vocab,
-    ).to(device)
-    model.load_state_dict(ckpt["model_state"])
-    model.eval()
+    model = sm.build_student_from_ckpt(ckpt, device=device)
 
     stem_dir = os.path.join(_cache_env.WORKSPACE, "stems", song)
     if not os.path.isdir(stem_dir):
@@ -222,7 +254,7 @@ def run_inference(song, ckpt_path=None, report_prefix="v8",
     if os.path.isdir(sub_base):
         for item in os.listdir(sub_base):
             p = os.path.join(sub_base, item)
-            if os.path.isdir(p) and item not in ("phase13", "v7", "v8"):
+            if os.path.isdir(p) and item not in ("phase13", "v7", "v8", "v9"):
                 shutil.rmtree(p, ignore_errors=True)
     os.makedirs(sub_base, exist_ok=True)
 
@@ -309,48 +341,61 @@ def run_inference(song, ckpt_path=None, report_prefix="v8",
         cleaned_wav = clean_rep["cleaned_wav"]
 
         t_inf0 = time.perf_counter()
-        feat = af.extract_features(cleaned_wav, sr=22050)
-        x_norm = (feat - feat_mean) / feat_std
-        if use_clap:
-            import clap_scorer
-            c_emb = clap_scorer.audio_embedding(cleaned_wav)
-            if c_emb is None:
-                c_emb = np.zeros(sm.CLAP_DIM, dtype=np.float32)
-            x_in = np.concatenate([x_norm, c_emb, sm.KB_TO_OH[kb_model]]).astype(np.float32)
-        else:
-            x_in = np.concatenate([x_norm, sm.KB_TO_OH[kb_model]]).astype(np.float32)
+        n_tta = max(1, int(tta_windows)) if ckpt.get("arch") == "v9_decoupled" else 1
+        x_batch = _extract_tta_inputs(cleaned_wav, feat_mean, feat_std, kb_model, use_clap, n_win=n_tta)
         with torch.no_grad():
-            xt = torch.from_numpy(x_in).unsqueeze(0).to(device)
+            xt = torch.from_numpy(x_batch).to(device)
             s_log, p_pred = model(xt)
-            probs = torch.softmax(s_log, dim=1).squeeze(0).cpu().numpy()
-            p_vec = p_pred.squeeze(0).cpu().numpy()
+            mean_log = s_log.mean(dim=0, keepdim=True)
+            probs = torch.softmax(mean_log, dim=1).squeeze(0).cpu().numpy()
+            p_vec = p_pred.mean(dim=0).cpu().numpy()
         infer_ms = round((time.perf_counter() - t_inf0) * 1000.0, 1)
 
-        allowed = set(sm.allowed_seeds_for_stem(stem, seed_vocab=seed_vocab))
-        masked_probs = np.array([
-            float(probs[i]) if seed_vocab[i] in allowed else 0.0
-            for i in range(len(seed_vocab))
-        ], dtype=np.float64)
-        if masked_probs.sum() > 0:
-            masked_probs /= masked_probs.sum()
-        else:
-            for i in range(len(seed_vocab)):
-                if seed_vocab[i] in allowed:
-                    masked_probs[i] = 1.0 / max(1, len(allowed))
+        # Soft stem routing: normal stem constraint + high-confidence out-of-stem rescue
+        # (prevents BS-RoFormer misrouted organ/flute in `guitar` from being hard-masked out)
+        cand_list, masked_probs, rescue_triggered, raw_top_seed = sm.resolve_stem_candidates(
+            stem, probs, seed_vocab=seed_vocab
+        )
+        allowed = set(cand_list)
 
         top3_idx = np.argsort(masked_probs)[::-1][:3]
-        top3 = [{"seed": seed_vocab[int(i)], "prob": round(float(masked_probs[int(i)]), 4)} for i in top3_idx]
+        top3 = [
+            {"seed": seed_vocab[int(i)], "prob": round(float(masked_probs[int(i)]), 4)}
+            for i in top3_idx if masked_probs[int(i)] > 0.0
+        ]
         pred_seed = top3[0]["seed"]
-        routing_note = f"student_model ({pred_seed}, {top3[0]['prob']*100:.1f}%)"
+        routing_note = (
+            f"student_rescue ({pred_seed}, {top3[0]['prob']*100:.1f}%)"
+            if rescue_triggered
+            else f"student_model ({pred_seed}, {top3[0]['prob']*100:.1f}%)"
+        )
 
-        # Offline CLAP audio-to-audio seed verification on `other` stems (zero API cost)
-        if clap_verify_other and stem == "other" and len(allowed) > 1:
+        # Offline CLAP audio-to-audio seed verification:
+        #   - Always on `other` stems (multi-instrument residual bucket)
+        #   - On `guitar`/`piano` whenever out-of-stem rescue triggers OR top-1 confidence is ambiguous
+        top1_p = top3[0]["prob"]
+        top2_p = top3[1]["prob"] if len(top3) > 1 else 0.0
+        need_verify = (
+            clap_verify_other
+            and len(allowed) > 1
+            and (
+                stem == "other"
+                or rescue_triggered
+                or (stem in ("piano", "guitar") and (top1_p < 0.80 or (top1_p - top2_p) < 0.30))
+            )
+        )
+        if need_verify:
             try:
                 reg = json.load(open(vcs.SEED_REGISTRY_PATH, encoding="utf-8"))
                 cand_seeds = [x["seed"] for x in top3 if x["seed"] in reg]
-                for extra in seed_vocab:
-                    if extra in allowed and extra in reg and extra not in cand_seeds:
-                        cand_seeds.append(extra)
+                if stem == "other":
+                    for extra in seed_vocab:
+                        if extra in allowed and extra in reg and extra not in cand_seeds:
+                            cand_seeds.append(extra)
+                else:
+                    for extra in cand_list:
+                        if extra in reg and extra not in cand_seeds:
+                            cand_seeds.append(extra)
                 v_dir = os.path.join(out_sub, "_clap_verify")
                 best_s, best_sc, best_clap = pred_seed, -1e9, 0.0
                 for cs_name in cand_seeds:
@@ -371,24 +416,26 @@ def run_inference(song, ckpt_path=None, report_prefix="v8",
                     )
                     c_sim = float(m0["clap_sim"]) if m0.get("clap_sim") is not None else 0.0
                     s_prob = float(masked_probs[seed_vocab.index(cs_name)])
-                    comb = 0.65 * c_sim + 0.35 * s_prob
+                    # Give Student semantic probability + CLAP audio-to-audio balanced weight
+                    comb = 0.60 * c_sim + 0.40 * s_prob
                     if not m0["clipping"] and comb > best_sc:
                         best_sc = comb
                         best_s = cs_name
                         best_clap = c_sim
                 pred_seed = best_s
-                routing_note = f"student+clap_verify ({pred_seed}, clap={best_clap:.3f})"
+                tag_v = "student_rescue+clap_verify" if rescue_triggered else "student+clap_verify"
+                routing_note = f"{tag_v} ({pred_seed}, clap={best_clap:.3f})"
                 shutil.rmtree(v_dir, ignore_errors=True)
             except Exception:
                 pass
 
-        # Re-evaluate param head conditioned on final chosen seed when residual_params or seed changed
-        if residual_params and pred_seed != top3[0]["seed"]:
+        # Always re-evaluate param head conditioned on final chosen seed when residual_params is active
+        if residual_params:
             with torch.no_grad():
-                xt = torch.from_numpy(x_in).unsqueeze(0).to(device)
-                forced_idx = torch.tensor([seed_vocab.index(pred_seed)], dtype=torch.long, device=device)
+                xt = torch.from_numpy(x_batch).to(device)
+                forced_idx = torch.full((len(xt),), seed_vocab.index(pred_seed), dtype=torch.long, device=device)
                 _, p_pred_forced = model(xt, seed_idx=forced_idx)
-                p_vec = p_pred_forced.squeeze(0).cpu().numpy()
+                p_vec = p_pred_forced.mean(dim=0).cpu().numpy()
 
         voice_cfg = sm.decode_params(p_vec, pred_seed)
         build = vcs.compile_and_render(
@@ -547,7 +594,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Run Student Model inference and generate report.")
     ap.add_argument("--song", required=True)
     ap.add_argument("--checkpoint", default=None)
-    ap.add_argument("--report-prefix", default="v8")
+    ap.add_argument("--report-prefix", default="v9")
     ap.add_argument("--no-clap-verify", action="store_true")
     ap.add_argument("--no-polish", action="store_true")
     ap.add_argument("--polish-evals", type=int, default=8)

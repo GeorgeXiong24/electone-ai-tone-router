@@ -40,7 +40,83 @@ _SEED_PROMPTS = {
     "organ": "pipe organ or church organ playing sustained chords and melodies",
 }
 
-_CACHE = {"model": None, "processor": None, "device": None, "failed": False, "text_embeds": {}}
+_SEED_PROMPT_ENSEMBLE = {
+    "piano": [
+        "solo acoustic grand piano playing chords and melody",
+        "acoustic concert piano classical or jazz performance",
+        "upright acoustic piano playing warm harmonic accompaniment",
+        "percussive hammered acoustic piano keys with natural sustain",
+    ],
+    "electric_piano": [
+        "vintage fender rhodes electric piano playing warm bell-like chords",
+        "wurlitzer or rhodes tine electric piano soul jazz keyboard",
+        "smooth warm electric piano chords with gentle tremolo",
+        "electric keyboard rhodes ballad accompaniment",
+    ],
+    "acoustic_guitar": [
+        "solo acoustic steel-string guitar fingerstyle plucked strings",
+        "classical nylon-string acoustic guitar arpeggios and chords",
+        "strummed acoustic guitar rhythm accompaniment",
+        "warm woody acoustic guitar melody and chords",
+    ],
+    "electric_guitar": [
+        "clean electric guitar playing melodic notes and chords",
+        "jazz hollow-body clean electric guitar picking",
+        "rock electric guitar riffs and sustained chords through amplifier",
+        "bright electric guitar strumming and lead melody",
+    ],
+    "bass": [
+        "solo electric bass guitar low-end groove",
+        "upright double bass walking jazz bassline",
+        "deep punchy bass guitar rhythm foundation",
+        "low-register bass instrument playing root notes",
+    ],
+    "violin": [
+        "solo violin bowed string instrument playing expressive melody",
+        "classical solo violin with vibrato and bow articulation",
+        "high-register solo fiddle or violin melodic line",
+        "intimate solo violin performance",
+    ],
+    "strings_ensemble": [
+        "orchestral string ensemble violins violas and cellos playing harmonies",
+        "string quartet chamber ensemble sustained bowed strings",
+        "lush orchestral string section legato accompaniment",
+        "cinematic ensemble strings and cello harmony",
+    ],
+    "flute": [
+        "solo concert flute woodwind instrument playing airy melody",
+        "classical silver flute breathy pure melodic tone",
+        "solo flute or pan flute woodwind performance",
+        "high-register woodwind flute legato melody with vibrato",
+    ],
+    "saxophone": [
+        "solo tenor saxophone jazz woodwind instrument",
+        "expressive alto saxophone reed melody with warm vibrato",
+        "smooth jazz saxophone ballad solo",
+        "breathy brassy saxophone jazz improvisation",
+    ],
+    "trumpet": [
+        "solo jazz or classical brass trumpet playing melody",
+        "bright brass trumpet horn fanfare and solo",
+        "warm jazz trumpet or flugelhorn melodic solo",
+        "resonant brass trumpet sustained notes",
+    ],
+    "organ": [
+        "pipe organ or church organ playing sustained chords and melodies",
+        "cathedral pipe organ rich harmonic stops",
+        "hammond electric organ sustained gospel jazz chords",
+        "classical organ keyboard continuous sustained pipes",
+    ],
+}
+
+_CACHE = {
+    "model": None,
+    "processor": None,
+    "device": None,
+    "failed": False,
+    "text_embeds": {},
+    "ensemble_embeds": {},
+}
 _LOCK = threading.Lock()
 
 
@@ -130,8 +206,41 @@ def clap_audio_similarity(ref_wav, cand_wav, sr=22050):
     return round(float(np.dot(e_ref, e_cand)), 4)
 
 
+def get_seed_text_prototypes(seed_vocab):
+    """Return L2-normalized multi-prompt CLAP text prototype matrix `(len(seed_vocab), 512)`."""
+    model, processor, device = _get_clap()
+    if model is None:
+        return None
+    missing = [s for s in seed_vocab if s not in _CACHE["ensemble_embeds"]]
+    if missing:
+        with _LOCK:
+            missing = [s for s in seed_vocab if s not in _CACHE["ensemble_embeds"]]
+            for s in missing:
+                prompts = _SEED_PROMPT_ENSEMBLE.get(s, [_SEED_PROMPTS.get(s, s.replace("_", " "))])
+                t_in = processor(text=prompts, return_tensors="pt", padding=True)
+                t_in = {k: v.to(device) for k, v in t_in.items() if isinstance(v, torch.Tensor)}
+                with torch.no_grad():
+                    t_emb = _to_tensor(model.get_text_features(**t_in))
+                    t_emb = torch.nn.functional.normalize(t_emb, dim=-1)
+                    proto = torch.nn.functional.normalize(t_emb.mean(dim=0, keepdim=True), dim=-1)
+                _CACHE["ensemble_embeds"][s] = proto.squeeze(0).detach().cpu().numpy().astype(np.float32)
+    return np.stack([_CACHE["ensemble_embeds"][s] for s in seed_vocab], axis=0).astype(np.float32)
+
+
+def clap_text_sim_vector(clap_emb, seed_vocab):
+    """Return raw cosine similarities `(len(seed_vocab),)` between an audio CLAP embedding and seed prototypes."""
+    if clap_emb is None:
+        return np.zeros(len(seed_vocab), dtype=np.float32)
+    protos = get_seed_text_prototypes(seed_vocab)
+    if protos is None:
+        return np.zeros(len(seed_vocab), dtype=np.float32)
+    e = np.asarray(clap_emb, dtype=np.float32)
+    e = e / (float(np.linalg.norm(e)) + 1e-8)
+    return (protos @ e).astype(np.float32)
+
+
 def clap_classify_seed(wav_path, allowed_seeds):
-    """Zero-shot CLAP audio-text probability distribution over `allowed_seeds`."""
+    """Zero-shot multi-prompt CLAP audio-text probability distribution over `allowed_seeds`."""
     model, processor, device = _get_clap()
     if model is None or not allowed_seeds:
         return {s: 1.0 / max(1, len(allowed_seeds)) for s in allowed_seeds}
@@ -139,18 +248,7 @@ def clap_classify_seed(wav_path, allowed_seeds):
     if e_aud is None:
         return {s: 1.0 / max(1, len(allowed_seeds)) for s in allowed_seeds}
 
-    missing = [s for s in allowed_seeds if s not in _CACHE["text_embeds"]]
-    if missing:
-        prompts = [_SEED_PROMPTS.get(s, s.replace("_", " ")) for s in missing]
-        t_in = processor(text=prompts, return_tensors="pt", padding=True)
-        t_in = {k: v.to(device) for k, v in t_in.items() if isinstance(v, torch.Tensor)}
-        with torch.no_grad():
-            t_emb = _to_tensor(model.get_text_features(**t_in))
-            t_emb = torch.nn.functional.normalize(t_emb, dim=-1).detach().cpu().numpy()
-        for s, vec in zip(missing, t_emb):
-            _CACHE["text_embeds"][s] = vec.astype(np.float32)
-
-    sims = np.array([float(np.dot(e_aud, _CACHE["text_embeds"][s])) for s in allowed_seeds], dtype=np.float64)
+    sims = clap_text_sim_vector(e_aud, allowed_seeds).astype(np.float64)
     logits = (sims - sims.max()) * 18.0
     probs = np.exp(logits)
     probs /= probs.sum() + 1e-12

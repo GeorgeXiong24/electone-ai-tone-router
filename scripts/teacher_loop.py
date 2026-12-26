@@ -479,16 +479,34 @@ def trust_region_polish(song, keyboard, stem, student_cfg, cleaned_wav, run_root
             pass
 
     final_b = best_track["b"]
-    # Final authoritative evaluation with CLAP enabled
+    # Final authoritative evaluation with CLAP enabled + perceptual CLAP safeguard
     final_m = pe.evaluate_pair(
         cleaned_wav, final_b["audition_wav"],
         aligned_phrase=True, apply_eval_reverb=True,
         use_clap=True, seed_instrument=seed_name,
     )
+    init_m_clap = pe.evaluate_pair(
+        cleaned_wav, init_b["audition_wav"],
+        aligned_phrase=True, apply_eval_reverb=True,
+        use_clap=True, seed_instrument=seed_name,
+    )
+    clap_init = float(init_m_clap.get("clap_sim") or 0.0)
+    clap_final = float(final_m.get("clap_sim") or 0.0)
+    # Guardrail: reject polish if CLAP perceptual similarity drops sharply without huge spectral gain
+    if (
+        final_b is not init_b
+        and not init_m_clap.get("clipping")
+        and (clap_init - clap_final) > 0.06
+        and (float(final_m["local_score"]) - float(init_m_clap["local_score"])) < 8.0
+    ):
+        final_b, final_m = init_b, init_m_clap
+
     summary = {
-        "before_local_score": float(init_m["local_score"]),
+        "before_local_score": float(init_m_clap["local_score"]),
         "after_local_score": float(final_m["local_score"]),
-        "delta_local_score": round(float(final_m["local_score"]) - float(init_m["local_score"]), 2),
+        "delta_local_score": round(float(final_m["local_score"]) - float(init_m_clap["local_score"]), 2),
+        "before_clap": round(clap_init, 4),
+        "after_clap": round(float(final_m.get("clap_sim") or 0.0), 4),
         "tr_evals": int(eval_counter["n"]),
         "improved": final_b is not init_b,
     }
